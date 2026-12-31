@@ -2,7 +2,11 @@
 
 Headless **ComfyUI (`>= 0.30.0`) + MiniMax H3** batch video runner built for **Google Colab (A100 80GB / 40GB)** and Linux CUDA hosts (**RunPod / Vast.ai**).
 
-`colab-h3-runner` only handles cloud bootstrapping, on-demand weight staging, strict JSON manifest validation, and batch video execution. Creative assets, JSON manifests, and output `.mp4` files live in your Google Drive workspace (e.g. `/content/drive/MyDrive/heroine_studio`), while ComfyUI, Python environments, and model weights stay strictly on fast local SSD (`/content/ComfyUI`).
+`colab-h3-runner` only handles cloud bootstrapping, on-demand weight staging, strict JSON manifest validation, and batch video execution. `--workspace` works identically with either:
+- an **ephemeral local workspace** (e.g. `/content/job_workspace`) populated via `colab upload` and pulled back via `colab download` — **100% unattended with zero browser Drive-auth clicks**, or
+- a **Google Drive mount** (e.g. `/content/drive/MyDrive/heroine_studio`).
+
+ComfyUI, Python environments, and model weights always stay on fast local SSD (`/content/ComfyUI`), **never** inside `--workspace`.
 
 ---
 
@@ -22,19 +26,22 @@ Headless **ComfyUI (`>= 0.30.0`) + MiniMax H3** batch video runner built for **G
 
 ---
 
-## Colab A100 (80GB / 40GB) Weight & Quantization Strategy
+## Colab A100 (40GB / 80GB) Weight & Quantization Strategy
+
+Verified live Colab A100 environment: **A100-SXM4-40GB + 83.5 GB RAM + 235 GB `/content` SSD + Python 3.13.18 + PyTorch 2.14.1+cu130**. `scripts/colab_bootstrap.sh` detects and **reuses Colab's preinstalled CUDA PyTorch directly** (filtering `torch`/`torchvision`/`torchaudio` out of `ComfyUI/requirements.txt`) so zero time is wasted reinstalling CUDA/torch.
 
 All weights are pulled on demand from [`Comfy-Org/MiniMax-H3`](https://huggingface.co/Comfy-Org/MiniMax-H3) with `HF_HUB_ENABLE_HF_TRANSFER=1` **only for jobs remaining after `--indices` and `--skip-existing`**.
 
-With `--quant auto` (default), `gpu_profile.py` probes `nvidia-smi` and picks the optimal Colab-compatible stack (zero `cu130` reinstall risk):
+With `--quant auto` and `--video-vae-quant auto` (defaults), `gpu_profile.py` probes `nvidia-smi` + `torch.version.cuda` and picks the optimal stack:
 
-| Hardware | Auto Quant | ComfyUI Flags | Single-Chain Download |
+| Hardware & Runtime | Auto Quant + Video VAE | ComfyUI Flags | Single-Chain Download |
 | --- | --- | --- | --- |
-| **A100 80GB / H100 (≥ 70 GB)** | `pruned_bf16` (37.46 GB) + `video_vae_fp16` | Full speed (no `--lowvram`) | ~57.5 GB (`fl2va` only) |
-| **A100 40GB / L40S (36–69 GB)** | `pruned_fp8_scaled` (19.52 GB) + `video_vae_fp16` | `--reserve-vram 2.0` | ~39.5 GB (`fl2va` only) |
-| **24 GB (L4 / 3090 / 4090)** | `pruned_fp8_scaled` (19.52 GB) + `video_vae_fp16` | `--lowvram` + `MiniMaxH3ContextWindows` | ~39.5 GB (`fl2va` only) |
+| **Colab A100 40GB + PyTorch `cu130+`** | `pruned_int8_convrot` (19.53 GB) + `video_vae_int8_convrot` (2.62 GB) + `nvfp4_awq` (14.61 GB) | `--reserve-vram 2.0` (offloads smoothly to 83.5 GB RAM) | **~37.3 GB** (`fl2va` only) |
+| **40GB / 48GB (CUDA < 13.0)** | `pruned_fp8_scaled` (19.52 GB) + `video_vae_fp16` (4.85 GB) | `--reserve-vram 2.0` | ~39.5 GB (`fl2va` only) |
+| **A100 80GB / H100 (≥ 70 GB)** | `pruned_bf16` (37.46 GB) + `video_vae_fp16` (4.85 GB) | Full speed (no `--lowvram`) | ~57.5 GB (`fl2va` only) |
+| **24 GB (L4 / 3090 / 4090)** | `pruned_int8_convrot` (`cu130+`) / `pruned_fp8_scaled` (`<13.0`) | `--lowvram` + `MiniMaxH3ContextWindows` | ~37.3–39.5 GB (`fl2va` only) |
 
-> SageAttention (`--use-sage-attention`) is auto-enabled on Ampere+ (`sm_80+`) when `sageattention` is importable, and gracefully falls back to PyTorch native SDPA otherwise. On hosts with CUDA 13.0 (`cu130`), you may also pass `--quant pruned_int8_convrot` or `--quant int8_convrot`.
+> SageAttention (`--use-sage-attention`) is auto-enabled on Ampere+ (`sm_80+`) when `sageattention` is importable, and gracefully falls back to PyTorch native SDPA otherwise. You can always override manually via `--quant` / `--video-vae-quant` / `--text-encoder-quant`.
 
 ### Exact `Comfy-Org/MiniMax-H3` Model Paths
 
@@ -63,9 +70,27 @@ python run_h3_jobs.py \
   --dry-run
 ```
 
-### 2. Google Colab / `google-colab-cli`
+### 2A. Google Colab · 100% Unattended Zero-Click Workflow (Recommended — No Drive Mount Popup)
 
-Open [notebooks/run_manifest.ipynb](notebooks/run_manifest.ipynb) in Google Colab (select **A100**), or execute via CLI inside a Colab runtime:
+Upload only the small JSON manifest + keyframes to `/content/job_workspace` via `colab upload`, run on A100 without touching Google Drive OAuth, pull back finished `.mp4` files via `colab download`, and then unassign the runtime:
+
+```bash
+# On Colab VM (e.g. via google-colab-cli):
+git clone https://github.com/MaChenhao/colab-h3-runner.git /content/colab-h3-runner
+bash /content/colab-h3-runner/scripts/colab_bootstrap.sh
+
+python /content/colab-h3-runner/run_h3_jobs.py \
+  --workspace "/content/job_workspace" \
+  --manifest "heroines/ballet/stages/stage21_night_spring_shrine/_flow_queues/stage21_videos.json" \
+  --indices "1-5" \
+  --skip-existing \
+  --summary-json "/content/job_workspace/_h3_summary.json"
+# After `colab download` finishes pulling /content/job_workspace/.../videos/*.mp4, unassign the VM.
+```
+
+### 2B. Google Colab · Google Drive Mount Workflow
+
+Open [notebooks/run_manifest.ipynb](notebooks/run_manifest.ipynb) in Google Colab (select **A100**) or run directly with a mounted Drive workspace (and `--auto-unassign` so Compute Units stop automatically after Drive flush):
 
 ```bash
 git clone https://github.com/MaChenhao/colab-h3-runner.git /content/colab-h3-runner

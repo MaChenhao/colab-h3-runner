@@ -85,8 +85,10 @@ def build_weight_plan(
         raise ValueError(f"Unsupported resolved quant: {quant!r}")
     if text_encoder_quant not in SUPPORTED_TEXT_ENCODER_QUANTS:
         raise ValueError(f"Unsupported text_encoder_quant: {text_encoder_quant!r}")
-    if video_vae_quant not in SUPPORTED_VIDEO_VAE_QUANTS:
-        raise ValueError(f"Unsupported video_vae_quant: {video_vae_quant!r}")
+    if video_vae_quant not in VIDEO_VAE_MODELS:
+        raise ValueError(
+            f"Unsupported resolved video_vae_quant: {video_vae_quant!r} (expected one of {tuple(VIDEO_VAE_MODELS)})"
+        )
 
     jobs = list(pending_jobs)
     if not jobs:

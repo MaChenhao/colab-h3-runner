@@ -307,3 +307,72 @@ def test_missing_comfy_node_returns_fatal_exit_2(tmp_path: Path) -> None:
         log=lambda _: None,
     )
     assert code == EXIT_FATAL_ERROR
+
+
+def test_zero_click_local_workspace_on_colab_a100_40gb_cu130(tmp_path: Path) -> None:
+    """Verify ephemeral local /content/job_workspace style run picks int8_convrot on A100 40GB cu130."""
+    ws = tmp_path / "job_workspace"
+    ws.mkdir()
+    _create_png(ws / "keyframes/v01_end.png", 1280, 720)
+    manifest_path = ws / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "schema": "heroine_studio_h3_video_v1",
+                "stage": "ballet/stage21",
+                "defaults": {
+                    "mode": "fl2v",
+                    "width": 1280,
+                    "height": 704,
+                    "fps": 24,
+                    "frames": 73,
+                    "steps": 25,
+                    "cfg": 1.0,
+                    "audio_mode": "generate",
+                    "frame_fit": "strict_16_9",
+                    "out_dir": "videos",
+                },
+                "jobs": [
+                    {
+                        "tag": "v01_local",
+                        "mode": "fl2v",
+                        "start_frame": None,
+                        "end_frame": "keyframes/v01_end.png",
+                        "prompt": "Moonlit shrine leap toward final silhouette.",
+                        "seed": 1001,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    summary_path = ws / "_summary.json"
+    logs: list[str] = []
+
+    code = run_batch(
+        [
+            "--workspace",
+            str(ws),
+            "--manifest",
+            "manifest.json",
+            "--comfy-dir",
+            str(tmp_path / "ComfyUI"),
+            "--summary-json",
+            str(summary_path),
+            "--dry-run",
+        ],
+        gpu_detector=lambda **_: build_gpu_profile(
+            "NVIDIA A100-SXM4-40GB",
+            40960,
+            "8.0",
+            torch_cuda_version="13.0",
+            sage_attention=False,
+        ),
+        log=logs.append,
+    )
+    assert code == EXIT_OK
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert summary["gpu"]["torch_cuda_version"] == "13.0"
+    assert summary["weight_plan"]["quant"] == "pruned_int8_convrot"
+    assert summary["weight_plan"]["video_vae_quant"] == "int8_convrot"
+    assert any("local directory" in line for line in logs)

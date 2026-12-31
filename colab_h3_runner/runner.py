@@ -27,7 +27,12 @@ from .constants import (
     SUPPORTED_TEXT_ENCODER_QUANTS,
     SUPPORTED_VIDEO_VAE_QUANTS,
 )
-from .gpu_profile import GPUProfile, detect_gpu_profile, resolve_quant_choice
+from .gpu_profile import (
+    GPUProfile,
+    detect_gpu_profile,
+    resolve_quant_choice,
+    resolve_video_vae_quant_choice,
+)
 from .image_fit import FrameFitError, fit_keyframe_image, validate_keyframe_fit
 from .manifest import (
     Manifest,
@@ -347,7 +352,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--workspace",
         required=True,
-        help="Root directory of user creative workspace (e.g. /content/drive/MyDrive/heroine_studio).",
+        help=(
+            "Root directory of user creative workspace: either a Google Drive mount "
+            "(e.g. /content/drive/MyDrive/heroine_studio) or an ephemeral local directory "
+            "(e.g. /content/job_workspace) for zero-click colab upload/download workflows."
+        ),
     )
     parser.add_argument(
         "--manifest",
@@ -409,7 +418,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--quant",
         default="auto",
         choices=SUPPORTED_QUANTS,
-        help="MiniMax H3 diffusion quantization preset (default: auto -> pruned_bf16 on >=70GB, pruned_fp8_scaled on <=48GB).",
+        help=(
+            "MiniMax H3 diffusion quantization preset (default: auto -> pruned_bf16 on >=70GB; "
+            "pruned_int8_convrot on <=48GB with PyTorch cu130+, else pruned_fp8_scaled)."
+        ),
     )
     parser.add_argument(
         "--text-encoder-quant",
@@ -419,9 +431,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--video-vae-quant",
-        default="fp16",
+        default="auto",
         choices=SUPPORTED_VIDEO_VAE_QUANTS,
-        help="MiniMax H3 Video VAE precision (default: fp16).",
+        help="MiniMax H3 Video VAE precision (default: auto -> int8_convrot on cu130 <=48GB, fp16 otherwise).",
     )
     parser.add_argument(
         "--no-sage-attention",
@@ -494,6 +506,17 @@ def run_batch(
             exit_code = EXIT_FATAL_ERROR
             return exit_code
 
+        ws_posix = workspace.as_posix()
+        is_drive_workspace = "/content/drive" in ws_posix
+        ws_kind = "Google Drive mount" if is_drive_workspace else "local directory"
+        log(f"[workspace] {workspace} ({ws_kind})")
+        if args.auto_unassign and not is_drive_workspace and not args.dry_run:
+            log(
+                "[warning] --auto-unassign is set with a non-Drive local workspace; "
+                "ensure outputs are downloaded before VM teardown, or omit --auto-unassign "
+                "and unassign after `colab download`."
+            )
+
         comfy_dir = Path(args.comfy_dir)
         model_cache_dir = Path(args.model_cache_dir) if args.model_cache_dir else None
 
@@ -559,21 +582,25 @@ def run_batch(
 
         gpu_profile = gpu_detector(force_no_sage=args.no_sage_attention)
         resolved_quant = resolve_quant_choice(args.quant, gpu_profile)
+        resolved_video_vae = resolve_video_vae_quant_choice(args.video_vae_quant, gpu_profile)
         weight_plan = build_weight_plan(
             pending_jobs,
             quant=resolved_quant,
             text_encoder_quant=args.text_encoder_quant,
-            video_vae_quant=args.video_vae_quant,
+            video_vae_quant=resolved_video_vae,
         )
 
         if gpu_profile is not None:
             log(
                 f"[gpu] {gpu_profile.name} ({gpu_profile.vram_gb} GB VRAM, sm={gpu_profile.compute_capability}, "
-                f"sage={gpu_profile.sage_attention_available}) -> quant={resolved_quant}, "
+                f"torch_cuda={gpu_profile.torch_cuda_version}, sage={gpu_profile.sage_attention_available}) "
+                f"-> quant={resolved_quant}, video_vae={resolved_video_vae}, "
                 f"comfy_args={list(gpu_profile.comfy_extra_args)}"
             )
         else:
-            log(f"[gpu] no NVIDIA GPU detected -> quant={resolved_quant}")
+            log(
+                f"[gpu] no NVIDIA GPU detected -> quant={resolved_quant}, video_vae={resolved_video_vae}"
+            )
 
         log(
             f"[plan] selected={len(selected_jobs)}, skipped={len(results)}, pending={len(pending_jobs)}, "
@@ -825,6 +852,7 @@ def _build_summary_payload(
                 "name": gpu_profile.name,
                 "vram_mb": gpu_profile.vram_mb,
                 "compute_capability": gpu_profile.compute_capability,
+                "torch_cuda_version": gpu_profile.torch_cuda_version,
                 "sage_attention": gpu_profile.sage_attention_available,
                 "comfy_extra_args": list(gpu_profile.comfy_extra_args),
             }
