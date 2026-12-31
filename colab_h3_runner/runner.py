@@ -1,0 +1,845 @@
+"""Main CLI & batch orchestration engine for colab-h3-runner."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+from .comfy_client import ComfyExecutionError, ComfyUIClient
+from .comfy_server import ComfyServerError, ComfyUIServer, required_node_types_for_jobs
+from .constants import (
+    DEFAULT_COMFY_DIR,
+    DEFAULT_COMFY_HOST,
+    DEFAULT_COMFY_PORT,
+    EXIT_FATAL_ERROR,
+    EXIT_OK,
+    EXIT_PARTIAL_FAILURE,
+    SUPPORTED_QUANTS,
+    SUPPORTED_TEXT_ENCODER_QUANTS,
+    SUPPORTED_VIDEO_VAE_QUANTS,
+)
+from .gpu_profile import GPUProfile, detect_gpu_profile, resolve_quant_choice
+from .image_fit import FrameFitError, fit_keyframe_image, validate_keyframe_fit
+from .manifest import (
+    Manifest,
+    ManifestValidationError,
+    VideoJob,
+    load_and_validate_manifest,
+    parse_indices_spec,
+    resolve_workspace_path,
+)
+from .stitch import StitchError, extract_tail_clip, stitch_mid_peak_videos
+from .weights import (
+    WeightPlan,
+    build_weight_plan,
+    ensure_weights_on_local_disk,
+    validate_comfy_dir,
+    validate_model_cache_dir,
+)
+from .workflow_builder import SegmentSpec, build_segment_workflow, split_mid_peak_segments
+
+
+def atomic_write_file(src_local_path: Path, dst_path: Path) -> None:
+    """Copy a verified local file into destination atomically via temp file + os.replace.
+
+    Prevents truncated or half-synced files on Google Drive FUSE mounts.
+    """
+    if not src_local_path.is_file() or src_local_path.stat().st_size == 0:
+        raise RuntimeError(f"Refusing to commit empty output file: {src_local_path}")
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dst = dst_path.parent / f".{dst_path.name}.tmp.{os.getpid()}"
+    try:
+        shutil.copy2(src_local_path, tmp_dst)
+        os.replace(tmp_dst, dst_path)
+    finally:
+        if tmp_dst.exists():
+            try:
+                tmp_dst.unlink()
+            except OSError:
+                pass
+
+
+def append_failure_record(
+    failures_jsonl: Path,
+    *,
+    job: VideoJob,
+    error: str,
+    seconds: float,
+) -> None:
+    """Append a single structured failure line to <manifest_dir>/_h3_video_failures.jsonl."""
+    failures_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "index": job.index,
+        "tag": job.tag,
+        "mode": job.mode,
+        "error": error,
+        "seconds": round(seconds, 3),
+        "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+    with failures_jsonl.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        fh.flush()
+
+
+def safe_auto_unassign(
+    *,
+    sleep_seconds: float = 5.0,
+    log: Callable[[str], None] = print,
+) -> bool:
+    """Flush OS/Drive buffers, wait `sleep_seconds`, and call google.colab.runtime.unassign().
+
+    Returns True if Colab unassign was invoked, False on non-Colab environments.
+    Never raises.
+    """
+    log(f"[shutdown] syncing filesystems and waiting {sleep_seconds:.0f}s before auto-unassign...")
+    if hasattr(os, "sync"):
+        try:
+            os.sync()
+        except OSError:
+            pass
+    if sleep_seconds > 0:
+        time.sleep(sleep_seconds)
+    try:
+        from google.colab import runtime  # type: ignore[import-not-found]
+    except ImportError:
+        log("[shutdown] non-Colab environment detected; skipping runtime.unassign()")
+        return False
+    try:
+        log("[shutdown] calling google.colab.runtime.unassign()")
+        runtime.unassign()
+        return True
+    except Exception as exc:
+        log(f"[shutdown] runtime.unassign() raised an error (ignored): {exc}")
+        return False
+
+
+def is_existing_valid_output(path: Path) -> bool:
+    return path.is_file() and path.stat().st_size > 0
+
+
+@dataclass
+class JobRunResult:
+    index: int
+    tag: str
+    mode: str
+    status: str  # "ok", "skipped", "failed", "dry_run"
+    output: str
+    seconds: float = 0.0
+    error: str | None = None
+    parts: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "index": self.index,
+            "tag": self.tag,
+            "mode": self.mode,
+            "status": self.status,
+            "output": self.output,
+            "seconds": round(self.seconds, 3),
+        }
+        if self.error is not None:
+            d["error"] = self.error
+        if self.parts:
+            d["parts"] = self.parts
+        return d
+
+
+def preflight_validate_keyframes(jobs: Sequence[VideoJob], workspace: Path) -> None:
+    """Validate frame_fit policy (especially strict_16_9) for every keyframe of selected jobs."""
+    errors: list[str] = []
+    for job in jobs:
+        for field_name, relpath in job.keyframe_relpaths():
+            img_path = resolve_workspace_path(workspace, relpath)
+            try:
+                validate_keyframe_fit(
+                    img_path,
+                    job.frame_fit,
+                    label=f"jobs[{job.index}]({job.tag}).{field_name} ({relpath})",
+                )
+            except FrameFitError as exc:
+                errors.append(str(exc))
+    if errors:
+        raise ManifestValidationError(errors)
+
+
+def _prepare_and_upload_keyframe(
+    client: ComfyUIClient,
+    workspace: Path,
+    relpath: str,
+    job: VideoJob,
+    role: str,
+    tmp_dir: Path,
+) -> str:
+    src = resolve_workspace_path(workspace, relpath)
+    fitted = tmp_dir / f"{job.tag}_{role}_{job.width}x{job.height}.png"
+    fit_keyframe_image(src, fitted, job.width, job.height, job.frame_fit)
+    return client.upload_image(fitted)
+
+
+def _execute_single_job(
+    job: VideoJob,
+    manifest: Manifest,
+    workspace: Path,
+    client: ComfyUIClient,
+    weight_plan: WeightPlan,
+    *,
+    keep_parts: bool,
+    enable_context_windows: bool,
+    log: Callable[[str], None] = print,
+) -> list[str]:
+    """Execute one job (single pass or mid_peak 2-pass + stitch) and commit atomically."""
+    saved_parts: list[str] = []
+    with tempfile.TemporaryDirectory(prefix=f"h3_{job.tag}_") as tmp_str:
+        tmp_dir = Path(tmp_str)
+
+        # Optional 22-frame continuation clip from previous job
+        continue_upload: str | None = None
+        if job.continue_from_prev:
+            prev_job = manifest.jobs[job.index - 2]
+            prev_video = prev_job.output_path(workspace)
+            tail_clip = tmp_dir / f"{job.tag}_prev_tail22.mp4"
+            extract_tail_clip(
+                prev_video,
+                tail_clip,
+                include_audio=(job.audio_mode == "generate"),
+            )
+            continue_upload = client.stage_media_input(tail_clip, prefix=f"cont_{job.tag}")
+
+        def _on_progress(step: int, total: int) -> None:
+            if total > 0 and (step == total or step == 1 or step % 5 == 0):
+                log(f"  [{job.tag}] sampling step {step}/{total}")
+
+        if job.mode == "mid_peak":
+            assert job.peak_frame is not None
+            start_up = (
+                _prepare_and_upload_keyframe(
+                    client, workspace, job.start_frame, job, "start", tmp_dir
+                )
+                if job.start_frame
+                else None
+            )
+            peak_up = _prepare_and_upload_keyframe(
+                client, workspace, job.peak_frame, job, "peak", tmp_dir
+            )
+            end_up = (
+                _prepare_and_upload_keyframe(
+                    client, workspace, job.end_frame, job, "end", tmp_dir
+                )
+                if job.end_frame
+                else None
+            )
+
+            part1_spec, part2_spec = split_mid_peak_segments(
+                job,
+                start_frame_upload=start_up,
+                peak_frame_upload=peak_up,
+                end_frame_upload=end_up,
+                continue_clip_upload=continue_upload,
+            )
+
+            part1_local = tmp_dir / f"{job.tag}_part1.mp4"
+            part2_local = tmp_dir / f"{job.tag}_part2.mp4"
+            stitched_local = tmp_dir / f"{job.tag}.mp4"
+
+            log(f"  [{job.tag}] mid_peak Part 1 (pre: {part1_spec.frames}f -> peak)")
+            wf1 = build_segment_workflow(
+                part1_spec, weight_plan, enable_context_windows=enable_context_windows
+            )
+            client.run_workflow(wf1, part1_local, on_progress=_on_progress)
+
+            log(f"  [{job.tag}] mid_peak Part 2 (post: peak -> {part2_spec.frames}f)")
+            wf2 = build_segment_workflow(
+                part2_spec, weight_plan, enable_context_windows=enable_context_windows
+            )
+            client.run_workflow(wf2, part2_local, on_progress=_on_progress)
+
+            log(f"  [{job.tag}] stitching mid_peak parts via ffmpeg (drop frame 0 + 40ms acrossfade)")
+            stitch_mid_peak_videos(
+                part1_local,
+                part2_local,
+                stitched_local,
+                audio_mode=job.audio_mode,
+                fps=job.fps,
+            )
+
+            if keep_parts:
+                parts_dir = job.parts_dir(workspace)
+                p1_dst = parts_dir / f"{job.tag}_part1.mp4"
+                p2_dst = parts_dir / f"{job.tag}_part2.mp4"
+                atomic_write_file(part1_local, p1_dst)
+                atomic_write_file(part2_local, p2_dst)
+                saved_parts = [str(p1_dst), str(p2_dst)]
+
+            atomic_write_file(stitched_local, job.output_path(workspace))
+            return saved_parts
+
+        # Single-pass modes: t2v, i2v, fl2v, r2v
+        first_up: str | None = None
+        last_up: str | None = None
+        ref_img_ups: list[str] = []
+        ref_vid_ups: list[str] = []
+        ref_aud_ups: list[str] = []
+
+        if job.mode in ("i2v", "fl2v"):
+            if job.start_frame:
+                first_up = _prepare_and_upload_keyframe(
+                    client, workspace, job.start_frame, job, "start", tmp_dir
+                )
+            if job.end_frame:
+                last_up = _prepare_and_upload_keyframe(
+                    client, workspace, job.end_frame, job, "end", tmp_dir
+                )
+        elif job.mode == "r2v":
+            for i, rel in enumerate(job.ref_images, 1):
+                src = resolve_workspace_path(workspace, rel)
+                ref_img_ups.append(client.upload_image(src))
+            for i, rel in enumerate(job.ref_videos, 1):
+                src = resolve_workspace_path(workspace, rel)
+                ref_vid_ups.append(client.stage_media_input(src, prefix=f"r2v_vid{i}_{job.tag}"))
+            for i, rel in enumerate(job.ref_audios, 1):
+                src = resolve_workspace_path(workspace, rel)
+                ref_aud_ups.append(client.stage_media_input(src, prefix=f"r2v_aud{i}_{job.tag}"))
+
+        seg = SegmentSpec(
+            tag=job.tag,
+            mode=job.mode,
+            prompt=job.prompt or "",
+            width=job.width,
+            height=job.height,
+            frames=job.frames,
+            steps=job.steps,
+            cfg=job.cfg,
+            seed=job.seed,
+            audio_mode=job.audio_mode,
+            refine_upscale=job.refine_upscale,
+            upscale_factor=job.upscale_factor,
+            ref_image_size=job.ref_image_size,
+            first_frame_upload=first_up,
+            last_frame_upload=last_up,
+            ref_image_uploads=ref_img_ups,
+            ref_video_uploads=ref_vid_ups,
+            ref_audio_uploads=ref_aud_ups,
+            continue_clip_upload=continue_upload,
+        )
+        wf = build_segment_workflow(
+            seg, weight_plan, enable_context_windows=enable_context_windows
+        )
+        local_mp4 = tmp_dir / f"{job.tag}.mp4"
+        client.run_workflow(wf, local_mp4, on_progress=_on_progress)
+        atomic_write_file(local_mp4, job.output_path(workspace))
+        return saved_parts
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="run_h3_jobs.py",
+        description="Headless ComfyUI + MiniMax H3 batch video runner for Google Colab & Linux CUDA hosts.",
+    )
+    parser.add_argument(
+        "--workspace",
+        required=True,
+        help="Root directory of user creative workspace (e.g. /content/drive/MyDrive/heroine_studio).",
+    )
+    parser.add_argument(
+        "--manifest",
+        required=True,
+        help="Manifest JSON path (relative to --workspace or absolute).",
+    )
+    parser.add_argument(
+        "--indices",
+        default=None,
+        help="1-based job selection ranges, e.g. '1-5' or '1,3,7-9'. Defaults to all jobs.",
+    )
+    parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Skip jobs whose output .mp4 already exists and is non-empty.",
+    )
+    parser.add_argument(
+        "--snap-frames",
+        action="store_true",
+        help="Automatically snap frame counts upward to MiniMax H3's 17k+5 grid.",
+    )
+    parser.add_argument(
+        "--keep-parts",
+        action="store_true",
+        help="Keep intermediate Part 1 / Part 2 MP4s for mid_peak jobs under <out_dir>/_parts/.",
+    )
+    parser.add_argument(
+        "--summary-json",
+        default=None,
+        help="Optional path to write structured batch execution summary JSON.",
+    )
+    parser.add_argument(
+        "--model-cache-dir",
+        default=None,
+        help="Optional persistent weight cache directory OUTSIDE --workspace (copied to local SSD before launch).",
+    )
+    parser.add_argument(
+        "--no-cache-sync-back",
+        action="store_true",
+        help="Read from --model-cache-dir without writing newly downloaded weights back to it.",
+    )
+    parser.add_argument(
+        "--comfy-dir",
+        default=DEFAULT_COMFY_DIR,
+        help=f"Local ComfyUI installation directory OUTSIDE --workspace (default: {DEFAULT_COMFY_DIR}).",
+    )
+    parser.add_argument(
+        "--comfy-host",
+        default=DEFAULT_COMFY_HOST,
+        help=f"Headless ComfyUI listen host (default: {DEFAULT_COMFY_HOST}).",
+    )
+    parser.add_argument(
+        "--comfy-port",
+        type=int,
+        default=DEFAULT_COMFY_PORT,
+        help=f"Headless ComfyUI listen port (default: {DEFAULT_COMFY_PORT}).",
+    )
+    parser.add_argument(
+        "--quant",
+        default="auto",
+        choices=SUPPORTED_QUANTS,
+        help="MiniMax H3 diffusion quantization preset (default: auto -> pruned_bf16 on >=70GB, pruned_fp8_scaled on <=48GB).",
+    )
+    parser.add_argument(
+        "--text-encoder-quant",
+        default="nvfp4_awq",
+        choices=SUPPORTED_TEXT_ENCODER_QUANTS,
+        help="Qwen3-VL-32B text encoder quantization (default: nvfp4_awq).",
+    )
+    parser.add_argument(
+        "--video-vae-quant",
+        default="fp16",
+        choices=SUPPORTED_VIDEO_VAE_QUANTS,
+        help="MiniMax H3 Video VAE precision (default: fp16).",
+    )
+    parser.add_argument(
+        "--no-sage-attention",
+        action="store_true",
+        help="Disable automatic --use-sage-attention even if sageattention is installed.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate manifest, keyframes, index filtering, weight plan, and workflow graphs without downloading weights or starting ComfyUI.",
+    )
+    parser.add_argument(
+        "--auto-unassign",
+        action="store_true",
+        help="In outermost finally block, sync buffers, wait 5s, and call google.colab.runtime.unassign().",
+    )
+    return parser
+
+
+def _resolve_manifest_path(workspace: Path, manifest_arg: str) -> Path:
+    candidate = Path(manifest_arg)
+    if candidate.is_absolute():
+        return candidate
+    ws_candidate = resolve_workspace_path(workspace, manifest_arg)
+    if ws_candidate.exists():
+        return ws_candidate
+    return candidate
+
+
+def _write_summary(summary_path: Path, payload: dict[str, Any]) -> None:
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = summary_path.parent / f".{summary_path.name}.tmp.{os.getpid()}"
+    try:
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, summary_path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def run_batch(
+    argv: Sequence[str] | None = None,
+    *,
+    server_factory: Callable[..., Any] | None = None,
+    client_factory: Callable[..., Any] | None = None,
+    gpu_detector: Callable[..., GPUProfile | None] = detect_gpu_profile,
+    weight_stager: Callable[..., dict[str, Path]] = ensure_weights_on_local_disk,
+    unassign_fn: Callable[..., bool] = safe_auto_unassign,
+    log: Callable[[str], None] = print,
+) -> int:
+    """Execute the full CLI lifecycle and return strict exit code (0, 1, or 2)."""
+    parser = build_arg_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else EXIT_FATAL_ERROR
+        return EXIT_OK if code == 0 else EXIT_FATAL_ERROR
+
+    start_wall = time.monotonic()
+    server = None
+    exit_code = EXIT_FATAL_ERROR
+
+    try:
+        workspace = Path(args.workspace)
+        if not workspace.is_dir():
+            log(f"[error] --workspace does not exist or is not a directory: {workspace}")
+            exit_code = EXIT_FATAL_ERROR
+            return exit_code
+
+        comfy_dir = Path(args.comfy_dir)
+        model_cache_dir = Path(args.model_cache_dir) if args.model_cache_dir else None
+
+        try:
+            validate_comfy_dir(comfy_dir, workspace)
+            validate_model_cache_dir(model_cache_dir, workspace)
+        except ValueError as exc:
+            log(f"[error] {exc}")
+            exit_code = EXIT_FATAL_ERROR
+            return exit_code
+
+        manifest_path = _resolve_manifest_path(workspace, args.manifest)
+        try:
+            manifest = load_and_validate_manifest(
+                manifest_path,
+                workspace=workspace,
+                snap_frames=args.snap_frames,
+                check_files=True,
+            )
+        except ManifestValidationError as exc:
+            log(f"[error] {exc}")
+            exit_code = EXIT_FATAL_ERROR
+            return exit_code
+
+        for note in manifest.snap_notes:
+            log(f"[snap-frames] {note}")
+
+        try:
+            selected_indices = parse_indices_spec(args.indices, len(manifest.jobs))
+        except ValueError as exc:
+            log(f"[error] {exc}")
+            exit_code = EXIT_FATAL_ERROR
+            return exit_code
+
+        selected_jobs = [manifest.jobs[i - 1] for i in selected_indices]
+
+        # Keyframe strict_16_9 / frame_fit preflight on all selected jobs
+        try:
+            preflight_validate_keyframes(selected_jobs, workspace)
+        except ManifestValidationError as exc:
+            log(f"[error] {exc}")
+            exit_code = EXIT_FATAL_ERROR
+            return exit_code
+
+        # Partition skipped vs pending BEFORE planning weights (Engineering Rule #1)
+        results: list[JobRunResult] = []
+        pending_jobs: list[VideoJob] = []
+        for job in selected_jobs:
+            out_path = job.output_path(workspace)
+            if args.skip_existing and is_existing_valid_output(out_path):
+                log(f"[skip] #{job.index} {job.tag} -> already exists ({out_path})")
+                results.append(
+                    JobRunResult(
+                        index=job.index,
+                        tag=job.tag,
+                        mode=job.mode,
+                        status="skipped",
+                        output=job.output_relpath(),
+                    )
+                )
+            else:
+                pending_jobs.append(job)
+
+        gpu_profile = gpu_detector(force_no_sage=args.no_sage_attention)
+        resolved_quant = resolve_quant_choice(args.quant, gpu_profile)
+        weight_plan = build_weight_plan(
+            pending_jobs,
+            quant=resolved_quant,
+            text_encoder_quant=args.text_encoder_quant,
+            video_vae_quant=args.video_vae_quant,
+        )
+
+        if gpu_profile is not None:
+            log(
+                f"[gpu] {gpu_profile.name} ({gpu_profile.vram_gb} GB VRAM, sm={gpu_profile.compute_capability}, "
+                f"sage={gpu_profile.sage_attention_available}) -> quant={resolved_quant}, "
+                f"comfy_args={list(gpu_profile.comfy_extra_args)}"
+            )
+        else:
+            log(f"[gpu] no NVIDIA GPU detected -> quant={resolved_quant}")
+
+        log(
+            f"[plan] selected={len(selected_jobs)}, skipped={len(results)}, pending={len(pending_jobs)}, "
+            f"weights={len(weight_plan.files)} file(s) (~{weight_plan.total_approx_gb} GB)"
+        )
+        for spec in weight_plan.files:
+            log(f"  - [{spec.role}] {spec.repo_path} (~{spec.approx_gb} GB)")
+
+        # Dry-run: also verify workflow graph construction for every pending job and exit 0
+        if args.dry_run:
+            enable_ctx = gpu_profile.enable_context_windows if gpu_profile else False
+            for job in pending_jobs:
+                if job.mode == "mid_peak":
+                    p1, p2 = split_mid_peak_segments(
+                        job,
+                        start_frame_upload="dry_start.png" if job.start_frame else None,
+                        peak_frame_upload="dry_peak.png",
+                        end_frame_upload="dry_end.png" if job.end_frame else None,
+                        continue_clip_upload="dry_prev.mp4" if job.continue_from_prev else None,
+                    )
+                    build_segment_workflow(p1, weight_plan, enable_context_windows=enable_ctx)
+                    build_segment_workflow(p2, weight_plan, enable_context_windows=enable_ctx)
+                else:
+                    seg = SegmentSpec(
+                        tag=job.tag,
+                        mode=job.mode,
+                        prompt=job.prompt or "",
+                        width=job.width,
+                        height=job.height,
+                        frames=job.frames,
+                        steps=job.steps,
+                        cfg=job.cfg,
+                        seed=job.seed,
+                        audio_mode=job.audio_mode,
+                        refine_upscale=job.refine_upscale,
+                        upscale_factor=job.upscale_factor,
+                        ref_image_size=job.ref_image_size,
+                        first_frame_upload="dry_start.png" if job.start_frame else None,
+                        last_frame_upload="dry_end.png" if job.end_frame else None,
+                        ref_image_uploads=[f"dry_ref_{i}.png" for i in range(len(job.ref_images))],
+                        ref_video_uploads=[f"dry_vid_{i}.mp4" for i in range(len(job.ref_videos))],
+                        ref_audio_uploads=[f"dry_aud_{i}.wav" for i in range(len(job.ref_audios))],
+                        continue_clip_upload="dry_prev.mp4" if job.continue_from_prev else None,
+                    )
+                    build_segment_workflow(seg, weight_plan, enable_context_windows=enable_ctx)
+                results.append(
+                    JobRunResult(
+                        index=job.index,
+                        tag=job.tag,
+                        mode=job.mode,
+                        status="dry_run",
+                        output=job.output_relpath(),
+                    )
+                )
+
+            results.sort(key=lambda r: r.index)
+            if args.summary_json:
+                _write_summary(
+                    Path(args.summary_json),
+                    _build_summary_payload(
+                        manifest=manifest,
+                        manifest_path=manifest_path,
+                        dry_run=True,
+                        gpu_profile=gpu_profile,
+                        weight_plan=weight_plan,
+                        results=results,
+                        elapsed_seconds=time.monotonic() - start_wall,
+                    ),
+                )
+            log("[dry-run] all preflight checks and workflow builds passed.")
+            exit_code = EXIT_OK
+            return exit_code
+
+        # Nothing pending -> skip weight download & ComfyUI startup completely!
+        if not pending_jobs:
+            log("[done] all selected jobs already exist; nothing to run.")
+            if args.summary_json:
+                _write_summary(
+                    Path(args.summary_json),
+                    _build_summary_payload(
+                        manifest=manifest,
+                        manifest_path=manifest_path,
+                        dry_run=False,
+                        gpu_profile=gpu_profile,
+                        weight_plan=weight_plan,
+                        results=results,
+                        elapsed_seconds=time.monotonic() - start_wall,
+                    ),
+                )
+            exit_code = EXIT_OK
+            return exit_code
+
+        # Stage required weights onto fast local disk before launching ComfyUI
+        try:
+            weight_stager(
+                weight_plan,
+                comfy_dir / "models",
+                model_cache_dir=model_cache_dir,
+                sync_back_to_cache=not args.no_cache_sync_back,
+                log=log,
+            )
+        except Exception as exc:
+            log(f"[error] failed to prepare weights: {exc}")
+            exit_code = EXIT_FATAL_ERROR
+            return exit_code
+
+        # Launch headless ComfyUI and verify MiniMax H3 nodes
+        try:
+            if server_factory is not None:
+                server = server_factory(
+                    comfy_dir=comfy_dir,
+                    host=args.comfy_host,
+                    port=args.comfy_port,
+                    gpu_profile=gpu_profile,
+                )
+            else:
+                server = ComfyUIServer(
+                    comfy_dir=comfy_dir,
+                    host=args.comfy_host,
+                    port=args.comfy_port,
+                    gpu_profile=gpu_profile,
+                    log_path=Path(tempfile.gettempdir()) / "comfyui_h3_runner.log",
+                )
+            server.start(log=log)
+            server.verify_required_nodes(required_node_types_for_jobs(pending_jobs))
+        except ComfyServerError as exc:
+            log(f"[error] ComfyUI startup/verification failed: {exc}")
+            exit_code = EXIT_FATAL_ERROR
+            return exit_code
+
+        if client_factory is not None:
+            client = client_factory(
+                host=args.comfy_host,
+                port=args.comfy_port,
+                comfy_input_dir=comfy_dir / "input",
+            )
+        else:
+            client = ComfyUIClient(
+                host=args.comfy_host,
+                port=args.comfy_port,
+                comfy_input_dir=comfy_dir / "input",
+            )
+
+        failures_jsonl = manifest_path.parent / "_h3_video_failures.jsonl"
+        enable_ctx = gpu_profile.enable_context_windows if gpu_profile else False
+        failed_count = 0
+
+        for job in pending_jobs:
+            job_t0 = time.monotonic()
+            log(
+                f"[run] #{job.index} {job.tag} (mode={job.mode}, {job.width}x{job.height}, "
+                f"audio={job.audio_mode}, upscale={job.refine_upscale})"
+            )
+            try:
+                parts = _execute_single_job(
+                    job,
+                    manifest,
+                    workspace,
+                    client,
+                    weight_plan,
+                    keep_parts=args.keep_parts,
+                    enable_context_windows=enable_ctx,
+                    log=log,
+                )
+                elapsed = time.monotonic() - job_t0
+                log(f"[ok] #{job.index} {job.tag} -> {job.output_relpath()} ({elapsed:.1f}s)")
+                results.append(
+                    JobRunResult(
+                        index=job.index,
+                        tag=job.tag,
+                        mode=job.mode,
+                        status="ok",
+                        output=job.output_relpath(),
+                        seconds=elapsed,
+                        parts=parts,
+                    )
+                )
+            except (ComfyExecutionError, StitchError, FrameFitError, Exception) as exc:
+                elapsed = time.monotonic() - job_t0
+                err_msg = str(exc)
+                failed_count += 1
+                log(f"[fail] #{job.index} {job.tag}: {err_msg} ({elapsed:.1f}s)")
+                append_failure_record(failures_jsonl, job=job, error=err_msg, seconds=elapsed)
+                results.append(
+                    JobRunResult(
+                        index=job.index,
+                        tag=job.tag,
+                        mode=job.mode,
+                        status="failed",
+                        output=job.output_relpath(),
+                        seconds=elapsed,
+                        error=err_msg,
+                    )
+                )
+
+        results.sort(key=lambda r: r.index)
+        if args.summary_json:
+            _write_summary(
+                Path(args.summary_json),
+                _build_summary_payload(
+                    manifest=manifest,
+                    manifest_path=manifest_path,
+                    dry_run=False,
+                    gpu_profile=gpu_profile,
+                    weight_plan=weight_plan,
+                    results=results,
+                    elapsed_seconds=time.monotonic() - start_wall,
+                ),
+            )
+
+        exit_code = EXIT_PARTIAL_FAILURE if failed_count > 0 else EXIT_OK
+        return exit_code
+    finally:
+        if server is not None:
+            try:
+                server.stop()
+            except Exception:
+                pass
+        if args.auto_unassign:
+            unassign_fn(sleep_seconds=5.0, log=log)
+
+
+def _build_summary_payload(
+    *,
+    manifest: Manifest,
+    manifest_path: Path,
+    dry_run: bool,
+    gpu_profile: GPUProfile | None,
+    weight_plan: WeightPlan,
+    results: list[JobRunResult],
+    elapsed_seconds: float,
+) -> dict[str, Any]:
+    counts = {
+        "total_selected": len(results),
+        "succeeded": sum(1 for r in results if r.status == "ok"),
+        "skipped": sum(1 for r in results if r.status == "skipped"),
+        "failed": sum(1 for r in results if r.status == "failed"),
+        "dry_run": sum(1 for r in results if r.status == "dry_run"),
+    }
+    return {
+        "schema": manifest.schema,
+        "stage": manifest.stage,
+        "manifest": str(manifest_path),
+        "dry_run": dry_run,
+        "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "elapsed_seconds": round(elapsed_seconds, 3),
+        "gpu": (
+            {
+                "name": gpu_profile.name,
+                "vram_mb": gpu_profile.vram_mb,
+                "compute_capability": gpu_profile.compute_capability,
+                "sage_attention": gpu_profile.sage_attention_available,
+                "comfy_extra_args": list(gpu_profile.comfy_extra_args),
+            }
+            if gpu_profile
+            else None
+        ),
+        "weight_plan": weight_plan.to_summary_dict(),
+        "counts": counts,
+        "jobs": [r.to_dict() for r in results],
+    }
+
+
+def cli_main() -> None:
+    sys.exit(run_batch())
+
+
+if __name__ == "__main__":
+    cli_main()

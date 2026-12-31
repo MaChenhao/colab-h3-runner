@@ -1,0 +1,61 @@
+{
+  "schema": "heroine_studio_h3_video_v1",
+  "stage": "ballet/stage21_night_spring_shrine",
+  "defaults": {
+    "mode": "fl2v",
+    "width": 1280,
+    "height": 704,
+    "fps": 24,
+    "frames": 124,
+    "steps": 25,
+    "cfg": 1.0,
+    "audio_mode": "generate",
+    "frame_fit": "strict_16_9",
+    "refine_upscale": false,
+    "out_dir": "heroines/ballet/stages/stage21_night_spring_shrine/videos"
+  },
+  "jobs": [
+    {
+      "tag": "v01_shrine_mid_peak",
+      "mode": "mid_peak",
+      "start_frame": null,
+      "peak_frame": "heroines/ballet/stages/stage21_night_spring_shrine/video_keyframes/v01_peak_16x9.png",
+      "end_frame": null,
+      "pre_prompt": "Moonlit mountain shrine courtyard, cherry petals swirl upward as the ballerina gathers momentum into a soaring leap.",
+      "post_prompt": "Silk ribbons trail softly through lantern light as she lands effortlessly on wet stone steps, gentle wind chimes.",
+      "pre_frames": 73,
+      "post_frames": 73,
+      "seed": 1001
+    },
+    {
+      "tag": "v02_end_only_tension",
+      "mode": "fl2v",
+      "start_frame": null,
+      "end_frame": "heroines/ballet/stages/stage21_night_spring_shrine/video_keyframes/v02_climax_16x9.png",
+      "prompt": "Fast tracking push-in through drifting mist culminating in a crisp silhouetted poise beneath the torii gate.",
+      "frames": 107,
+      "seed": 1002
+    },
+    {
+      "tag": "v03_continue_from_v02",
+      "mode": "fl2v",
+      "start_frame": null,
+      "end_frame": "heroines/ballet/stages/stage21_night_spring_shrine/video_keyframes/v03_resolve_16x9.png",
+      "prompt": "Seamless continuation as she turns calmly toward the moonlit spring reflection, soft nocturnal ambience.",
+      "continue_from_prev": true,
+      "frames": 124,
+      "seed": 1003
+    },
+    {
+      "tag": "v04_r2v_character_showcase",
+      "mode": "r2v",
+      "prompt": "<Picture 1> performs a slow arabesque beside the glowing lantern reflection, subtle night breeze and silk rustle.",
+      "ref_images": [
+        "heroines/ballet/stages/stage21_night_spring_shrine/video_keyframes/v04_char_ref.png"
+      ],
+      "refine_upscale": true,
+      "frames": 124,
+      "seed": 1004
+    }
+  ]
+}
