@@ -23,6 +23,14 @@ from .constants import (
     EXIT_FATAL_ERROR,
     EXIT_OK,
     EXIT_PARTIAL_FAILURE,
+    NODE_CREATE_VIDEO,
+    NODE_IMAGE_TO_VIDEO,
+    NODE_LATENT_UPSCALE,
+    NODE_REFERENCE_TO_VIDEO,
+    NODE_SAMPLER_CUSTOM_ADVANCED,
+    NODE_SAVE_VIDEO,
+    NODE_VAE_DECODE,
+    NODE_VAE_DECODE_AUDIO,
     SUPPORTED_QUANTS,
     SUPPORTED_TEXT_ENCODER_QUANTS,
     SUPPORTED_VIDEO_VAE_QUANTS,
@@ -51,6 +59,206 @@ from .weights import (
     validate_model_cache_dir,
 )
 from .workflow_builder import SegmentSpec, build_segment_workflow, split_mid_peak_segments
+
+
+def default_log(message: str) -> None:
+    """Print a log message immediately with flush=True for real-time Colab cell streaming."""
+    print(message, flush=True)
+
+
+def format_duration(seconds: float) -> str:
+    """Format elapsed/ETA seconds compactly (e.g. '12s', '1m12s', '1h02m05s')."""
+    total = max(0, int(round(seconds)))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        minutes, secs = divmod(total, 60)
+        return f"{minutes}m{secs:02d}s"
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours}h{minutes:02d}m{secs:02d}s"
+
+
+def format_progress_bar(
+    step: int,
+    total: int,
+    elapsed_seconds: float,
+    *,
+    bar_width: int = 10,
+    prefix: str = "",
+) -> str:
+    """Render a real-time text progress bar with percentage, step ratio, elapsed, and ETA."""
+    if total <= 0:
+        clamped = 0
+        ratio = 0.0
+        eta_str = "--"
+    else:
+        clamped = max(0, min(step, total))
+        ratio = clamped / total
+        if clamped <= 0:
+            eta_str = "--"
+        elif clamped >= total:
+            eta_str = "0s"
+        elif elapsed_seconds <= 0:
+            eta_str = "--"
+        else:
+            eta_seconds = elapsed_seconds * (total - clamped) / clamped
+            eta_str = format_duration(eta_seconds)
+
+    pct = int(round(ratio * 100))
+    filled = max(0, min(bar_width, int(round(ratio * bar_width))))
+    bar = "█" * filled + "░" * (bar_width - filled)
+    core = f"[{bar}] {pct}% ({clamped}/{total}) | elapsed {format_duration(elapsed_seconds)} | ETA {eta_str}"
+    return f"{prefix} {core}" if prefix else core
+
+
+class SegmentProgressTracker:
+    """Tracks per-step sampling progress and ComfyUI execution stages with elapsed/ETA output."""
+
+    _NODE_STAGES: dict[str, tuple[str, str, str]] = {
+        NODE_IMAGE_TO_VIDEO: ("conditioning", "encoding prompt & keyframes...", "prompt & keyframe encoding"),
+        NODE_REFERENCE_TO_VIDEO: ("conditioning", "encoding prompt & reference media...", "prompt & reference encoding"),
+        NODE_LATENT_UPSCALE: ("upscale", "3D latent upscaling...", "3D latent upscaling"),
+        NODE_VAE_DECODE: ("video_vae", "decoding video via Video VAE...", "Video VAE decode"),
+        NODE_VAE_DECODE_AUDIO: ("audio_vae", "decoding audio via Audio VAE...", "Audio VAE decode"),
+        NODE_CREATE_VIDEO: ("mp4_save", "encoding & saving MP4...", "MP4 encode & save"),
+        NODE_SAVE_VIDEO: ("mp4_save", "encoding & saving MP4...", "MP4 encode & save"),
+    }
+
+    def __init__(
+        self,
+        *,
+        tag: str,
+        part_label: str | None = None,
+        refine_upscale: bool = False,
+        log: Callable[[str], None] = default_log,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.tag = tag
+        self.part_label = part_label
+        self.refine_upscale = refine_upscale
+        self.log = log
+        self.clock = clock
+
+        self._created_at = self.clock()
+        self._pass_index = 1
+        self._sampler_node_count = 0
+        self._pass_start: float | None = None
+        self._last_step: int | None = None
+        self._last_total: int | None = None
+        self._active_stage: tuple[str, str, str, float] | None = None
+
+    def _base_prefix(self) -> str:
+        parts = [self.tag]
+        if self.part_label:
+            parts.append(self.part_label)
+        return f"  [{' | '.join(parts)}]"
+
+    def _sampling_prefix(self) -> str:
+        parts = [self.tag]
+        if self.part_label:
+            parts.append(self.part_label)
+        if self.refine_upscale:
+            parts.append(f"Pass {self._pass_index}")
+        return f"  [{' | '.join(parts)}]"
+
+    def _close_active_stage(self) -> None:
+        if self._active_stage is None:
+            return
+        _key, done_label, stage_prefix, started_at = self._active_stage
+        elapsed = max(0.0, self.clock() - started_at)
+        self.log(f"{stage_prefix} {done_label} finished ({elapsed:.1f}s)")
+        self._active_stage = None
+
+    def on_node_start(self, _node_id: str, class_type: str) -> None:
+        if not class_type:
+            self._close_active_stage()
+            return
+
+        if class_type == NODE_SAMPLER_CUSTOM_ADVANCED:
+            self._close_active_stage()
+            self._sampler_node_count += 1
+            if self._sampler_node_count > 1:
+                self._pass_index = self._sampler_node_count
+            now = self.clock()
+            self._pass_start = now
+            self._last_step = None
+            self._last_total = None
+            prefix = self._sampling_prefix()
+            self.log(f"{prefix} sampling started...")
+            self._active_stage = ("sampling", "sampling", prefix, now)
+            return
+
+        stage_info = self._NODE_STAGES.get(class_type)
+        if stage_info is None:
+            return
+
+        stage_key, start_msg, done_label = stage_info
+        if self._active_stage is not None and self._active_stage[0] == stage_key:
+            return
+
+        self._close_active_stage()
+        now = self.clock()
+        prefix = self._base_prefix()
+        self.log(f"{prefix} {start_msg}")
+        self._active_stage = (stage_key, done_label, prefix, now)
+
+    def on_progress(self, step: int, total: int) -> None:
+        if total <= 0:
+            return
+
+        now = self.clock()
+        if (
+            self.refine_upscale
+            and self._last_step is not None
+            and (
+                step < self._last_step
+                or (self._last_total is not None and self._last_step >= self._last_total and step == 1)
+            )
+        ):
+            self._close_active_stage()
+            self._pass_index += 1
+            self._pass_start = now
+            self._last_step = None
+            self._last_total = None
+
+        if self._pass_start is None:
+            self._pass_start = self._created_at
+
+        elapsed = max(0.0, now - self._pass_start)
+        self.log(
+            format_progress_bar(
+                step,
+                total,
+                elapsed,
+                prefix=self._sampling_prefix(),
+            )
+        )
+        self._last_step = step
+        self._last_total = total
+
+    def finish(self) -> None:
+        self._close_active_stage()
+
+
+def _commit_output_atomically(
+    src_local_path: Path,
+    dst_path: Path,
+    *,
+    tag: str,
+    label: str = "output",
+    log: Callable[[str], None] = default_log,
+) -> None:
+    size_mb = (
+        src_local_path.stat().st_size / (1024 * 1024)
+        if src_local_path.is_file()
+        else 0.0
+    )
+    target_desc = "Google Drive" if "/content/drive" in dst_path.as_posix() else "workspace"
+    log(f"  [{tag}] writing {label} atomically to {target_desc}: {dst_path} ({size_mb:.2f} MB)...")
+    t0 = time.monotonic()
+    atomic_write_file(src_local_path, dst_path)
+    log(f"  [{tag}] atomic write finished ({time.monotonic() - t0:.1f}s) -> {dst_path}")
 
 
 def atomic_write_file(src_local_path: Path, dst_path: Path) -> None:
@@ -98,7 +306,7 @@ def append_failure_record(
 def safe_auto_unassign(
     *,
     sleep_seconds: float = 5.0,
-    log: Callable[[str], None] = print,
+    log: Callable[[str], None] = default_log,
 ) -> bool:
     """Flush OS/Drive buffers, wait `sleep_seconds`, and call google.colab.runtime.unassign().
 
@@ -199,7 +407,7 @@ def _execute_single_job(
     *,
     keep_parts: bool,
     enable_context_windows: bool,
-    log: Callable[[str], None] = print,
+    log: Callable[[str], None] = default_log,
 ) -> list[str]:
     """Execute one job (single pass or mid_peak 2-pass + stitch) and commit atomically."""
     saved_parts: list[str] = []
@@ -218,10 +426,6 @@ def _execute_single_job(
                 include_audio=(job.audio_mode == "generate"),
             )
             continue_upload = client.stage_media_input(tail_clip, prefix=f"cont_{job.tag}")
-
-        def _on_progress(step: int, total: int) -> None:
-            if total > 0 and (step == total or step == 1 or step % 5 == 0):
-                log(f"  [{job.tag}] sampling step {step}/{total}")
 
         if job.mode == "mid_peak":
             assert job.peak_frame is not None
@@ -259,15 +463,40 @@ def _execute_single_job(
             wf1 = build_segment_workflow(
                 part1_spec, weight_plan, enable_context_windows=enable_context_windows
             )
-            client.run_workflow(wf1, part1_local, on_progress=_on_progress)
+            tracker1 = SegmentProgressTracker(
+                tag=job.tag,
+                part_label="Part 1",
+                refine_upscale=job.refine_upscale,
+                log=log,
+            )
+            client.run_workflow(
+                wf1,
+                part1_local,
+                on_progress=tracker1.on_progress,
+                on_node_start=tracker1.on_node_start,
+            )
+            tracker1.finish()
 
             log(f"  [{job.tag}] mid_peak Part 2 (post: peak -> {part2_spec.frames}f)")
             wf2 = build_segment_workflow(
                 part2_spec, weight_plan, enable_context_windows=enable_context_windows
             )
-            client.run_workflow(wf2, part2_local, on_progress=_on_progress)
+            tracker2 = SegmentProgressTracker(
+                tag=job.tag,
+                part_label="Part 2",
+                refine_upscale=job.refine_upscale,
+                log=log,
+            )
+            client.run_workflow(
+                wf2,
+                part2_local,
+                on_progress=tracker2.on_progress,
+                on_node_start=tracker2.on_node_start,
+            )
+            tracker2.finish()
 
-            log(f"  [{job.tag}] stitching mid_peak parts via ffmpeg (drop frame 0 + 40ms acrossfade)")
+            stitch_t0 = time.monotonic()
+            log(f"  [{job.tag}] stitching mid_peak parts via ffmpeg (drop frame 0 + 40ms acrossfade)...")
             stitch_mid_peak_videos(
                 part1_local,
                 part2_local,
@@ -275,16 +504,19 @@ def _execute_single_job(
                 audio_mode=job.audio_mode,
                 fps=job.fps,
             )
+            log(f"  [{job.tag}] ffmpeg stitch finished ({time.monotonic() - stitch_t0:.1f}s)")
 
             if keep_parts:
                 parts_dir = job.parts_dir(workspace)
                 p1_dst = parts_dir / f"{job.tag}_part1.mp4"
                 p2_dst = parts_dir / f"{job.tag}_part2.mp4"
-                atomic_write_file(part1_local, p1_dst)
-                atomic_write_file(part2_local, p2_dst)
+                _commit_output_atomically(part1_local, p1_dst, tag=job.tag, label="Part 1", log=log)
+                _commit_output_atomically(part2_local, p2_dst, tag=job.tag, label="Part 2", log=log)
                 saved_parts = [str(p1_dst), str(p2_dst)]
 
-            atomic_write_file(stitched_local, job.output_path(workspace))
+            _commit_output_atomically(
+                stitched_local, job.output_path(workspace), tag=job.tag, label="output", log=log
+            )
             return saved_parts
 
         # Single-pass modes: t2v, i2v, fl2v, r2v
@@ -339,8 +571,21 @@ def _execute_single_job(
             seg, weight_plan, enable_context_windows=enable_context_windows
         )
         local_mp4 = tmp_dir / f"{job.tag}.mp4"
-        client.run_workflow(wf, local_mp4, on_progress=_on_progress)
-        atomic_write_file(local_mp4, job.output_path(workspace))
+        tracker = SegmentProgressTracker(
+            tag=job.tag,
+            refine_upscale=job.refine_upscale,
+            log=log,
+        )
+        client.run_workflow(
+            wf,
+            local_mp4,
+            on_progress=tracker.on_progress,
+            on_node_start=tracker.on_node_start,
+        )
+        tracker.finish()
+        _commit_output_atomically(
+            local_mp4, job.output_path(workspace), tag=job.tag, label="output", log=log
+        )
         return saved_parts
 
 
@@ -485,7 +730,7 @@ def run_batch(
     gpu_detector: Callable[..., GPUProfile | None] = detect_gpu_profile,
     weight_stager: Callable[..., dict[str, Path]] = ensure_weights_on_local_disk,
     unassign_fn: Callable[..., bool] = safe_auto_unassign,
-    log: Callable[[str], None] = print,
+    log: Callable[[str], None] = default_log,
 ) -> int:
     """Execute the full CLI lifecycle and return strict exit code (0, 1, or 2)."""
     parser = build_arg_parser()

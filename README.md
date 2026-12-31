@@ -88,9 +88,14 @@ python /content/colab-h3-runner/run_h3_jobs.py \
 # After `colab download` finishes pulling /content/job_workspace/.../videos/*.mp4, unassign the VM.
 ```
 
-### 2B. Google Colab · Google Drive Mount Workflow
+### 2B. Google Colab · Web Notebook (Google Drive Default + Live Progress + Auto-Unassign)
 
-Open [notebooks/run_manifest.ipynb](notebooks/run_manifest.ipynb) in Google Colab (select **A100**) or run directly with a mounted Drive workspace (and `--auto-unassign` so Compute Units stop automatically after Drive flush):
+Open [notebooks/run_manifest.ipynb](notebooks/run_manifest.ipynb) in Google Colab (select **A100**):
+- **Web defaults**: `WORKSPACE = "/content/drive/MyDrive/heroine_studio"`, `MOUNT_DRIVE = "auto"`, `SUMMARY_JSON = ""`, and `AUTO_UNASSIGN = True` (plus an outermost `try ... finally` safeguard in Cell 3 that runs `os.sync()`, sleeps 5s, and calls `google.colab.runtime.unassign()` when `AUTO_UNASSIGN=True` and `DRY_RUN=False`, even if the subprocess fails before starting).
+- **CLI overrides preserved**: setting `H3_WORKSPACE=/content/job_workspace`, `H3_MOUNT_DRIVE=auto` (or `never`), and `H3_AUTO_UNASSIGN=false` switches the exact same notebook into zero-click local workspace mode for `google-colab-cli`.
+- **Live cell streaming**: Cells 2 & 3 run subprocesses with `PYTHONUNBUFFERED=1` and line-by-line `subprocess.Popen` forwarding, so `git`, `colab_bootstrap.sh`, weight downloads, per-step sampling progress bars (`[█████░░░░░] 48% (12/25) | elapsed 1m12s | ETA 1m18s`), and stage timings (Video VAE, Audio VAE, ffmpeg stitch, atomic Drive write) stream directly into the Colab cell without needing a terminal.
+
+Or run directly from a Colab shell with a mounted Drive workspace:
 
 ```bash
 git clone https://github.com/MaChenhao/colab-h3-runner.git /content/colab-h3-runner
@@ -165,10 +170,11 @@ All paths are POSIX relative paths under `--workspace`:
 - Geometry: `width` & `height` multiples of 32 (e.g. `864x480`, `1024x576`, `1280x704`, `1344x768` — note `720` is rejected because `720 % 32 == 16`, which crashes H3's 16× VAE + 2×2 DiT patchify on keyframes), each `<= 1344`, `width * height <= 1,032,192`.
 - Temporal: `fps == 24`, frame counts (`frames`, `pre_frames`, `post_frames`) on `17k + 5` grid (`56, 73, 90, 107, 124, 141, 158...`; pass `--snap-frames` to auto-snap upward).
 - `frame_fit`: `"strict_16_9"` (default, rejects aspect ratio outside `1.70–1.85` to prevent silent head/feet cropping), `"contain_blur"` (full image preserved with blurred margins), `"crop_center"` (explicit cover crop).
+- Live observability: default logger flushes immediately (`flush=True`), prints a per-step progress bar with elapsed/ETA (including `Part 1`/`Part 2` for `mid_peak` and `Pass 1`/`Pass 2` for `refine_upscale`), and logs stage timings for prompt encoding, Video VAE decode, Audio VAE decode, MP4 save, ffmpeg stitch, and atomic destination write.
 - Atomic writes: outputs render to `/tmp`, then atomically rename into `<workspace>/<out_dir>/<tag>.mp4`.
 - Failures: single-job errors append JSON lines to `<manifest_dir>/_h3_video_failures.jsonl` without aborting remaining jobs.
 - Exit codes: `0` (all succeeded/skipped), `1` (partial job failures), `2` (CLI / preflight / fatal environment error).
-- `--auto-unassign`: outermost `finally` executes `os.sync()`, waits 5s for Drive flush, and calls `google.colab.runtime.unassign()` (ignored on non-Colab hosts).
+- `--auto-unassign`: outermost `finally` executes `os.sync()`, waits 5s for Drive flush, and calls `google.colab.runtime.unassign()` (ignored on non-Colab hosts); `notebooks/run_manifest.ipynb` Cell 3 also mirrors this safeguard in its own outer `try ... finally` when `AUTO_UNASSIGN=True` and `DRY_RUN=False`.
 
 ---
 

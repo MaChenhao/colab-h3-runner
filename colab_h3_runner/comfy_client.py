@@ -109,6 +109,7 @@ class ComfyUIClient:
         prompt_id: str,
         *,
         on_progress: Callable[[int, int], None] | None = None,
+        on_node_start: Callable[[str | None], None] | None = None,
     ) -> dict[str, Any]:
         """Wait for prompt completion via WebSocket (with /history fallback) and return history entry."""
         try:
@@ -143,12 +144,12 @@ class ComfyUIClient:
                         f"ComfyUI execution error on node {data.get('node_id')} "
                         f"({data.get('node_type')}): {data.get('exception_message', data)}"
                     )
-                elif (
-                    msg_type == "executing"
-                    and data.get("prompt_id") == prompt_id
-                    and data.get("node") is None
-                ):
-                    break
+                elif msg_type == "executing" and data.get("prompt_id") == prompt_id:
+                    node_id = data.get("node")
+                    if on_node_start is not None:
+                        on_node_start(str(node_id) if node_id is not None else None)
+                    if node_id is None:
+                        break
         finally:
             try:
                 ws.close()
@@ -233,9 +234,25 @@ class ComfyUIClient:
         dst_path: Path,
         *,
         on_progress: Callable[[int, int], None] | None = None,
+        on_node_start: Callable[[str, str], None] | None = None,
     ) -> Path:
         """Queue prompt, wait for completion, and download the resulting MP4 to `dst_path`."""
         prompt_id = self.queue_prompt(prompt_graph)
-        history = self.wait_for_prompt(prompt_id, on_progress=on_progress)
+
+        def _dispatch_node(node_id: str | None) -> None:
+            if on_node_start is None:
+                return
+            if node_id is None:
+                on_node_start("", "")
+                return
+            node_info = prompt_graph.get(node_id) or {}
+            class_type = str(node_info.get("class_type", ""))
+            on_node_start(node_id, class_type)
+
+        history = self.wait_for_prompt(
+            prompt_id,
+            on_progress=on_progress,
+            on_node_start=_dispatch_node if on_node_start is not None else None,
+        )
         video_info = self.extract_output_video_info(history)
         return self.download_output_video(video_info, dst_path)
