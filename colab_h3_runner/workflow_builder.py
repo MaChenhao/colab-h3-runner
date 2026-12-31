@@ -180,17 +180,26 @@ def build_segment_workflow(
     model_ref: list[Any] = [unet_id, 0]
 
     if enable_context_windows:
+        context_length = max(22, min(segment.frames, 124))
+        context_overlap = 39 if context_length >= 56 else 5
+        carry_frames = 22 if context_overlap >= 22 else 5
+        # ComfyUI's MiniMaxH3._window_payload() already slices minimax_keyframes (first_frame /
+        # last_frame) per window; split_conds_to_windows only splits multi-cond ConditioningCombine
+        # lists and is a no-op for single-prompt segments. Using sequential_steps (>0) with
+        # freenoise=False and carry_frames=22 (17*1+5) avoids joint pyramid cross-fades and
+        # FreeNoise repetition resetting i2v/fl2v windows back toward first_frame.
+        sequential_steps = max(1, (segment.steps * 2) // 3)
         ctx_id = g.add(
             NODE_CONTEXT_WINDOWS,
             {
                 "model": model_ref,
-                "context_length": min(segment.frames, 124),
-                "context_overlap": 39,
+                "context_length": context_length,
+                "context_overlap": context_overlap,
                 "fuse_method": "pyramid",
-                "freenoise": True,
+                "freenoise": False,
                 "split_conds_to_windows": False,
-                "sequential_steps": 0,
-                "carry_frames": 5,
+                "sequential_steps": sequential_steps,
+                "carry_frames": carry_frames,
             },
         )
         model_ref = [ctx_id, 0]

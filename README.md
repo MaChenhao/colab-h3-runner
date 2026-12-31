@@ -39,9 +39,12 @@ With `--quant auto` and `--video-vae-quant auto` (defaults), `gpu_profile.py` pr
 | **Colab A100 40GB + PyTorch `cu130+`** | `pruned_int8_convrot` (19.53 GB) + `video_vae_int8_convrot` (2.62 GB) + `nvfp4_awq` (14.61 GB) | `--reserve-vram 2.0` (offloads smoothly to 83.5 GB RAM) | **~37.3 GB** (`fl2va` only) |
 | **40GB / 48GB (CUDA < 13.0)** | `pruned_fp8_scaled` (19.52 GB) + `video_vae_fp16` (4.85 GB) | `--reserve-vram 2.0` | ~39.5 GB (`fl2va` only) |
 | **A100 80GB / H100 (≥ 70 GB)** | `pruned_bf16` (37.46 GB) + `video_vae_fp16` (4.85 GB) | Full speed (no `--lowvram`) | ~57.5 GB (`fl2va` only) |
-| **24 GB (L4 / 3090 / 4090)** | `pruned_int8_convrot` (`cu130+`) / `pruned_fp8_scaled` (`<13.0`) | `--lowvram` + `MiniMaxH3ContextWindows` | ~37.3–39.5 GB (`fl2va` only) |
+| **24 GB (L4 / 3090 / 4090)** | `pruned_int8_convrot` (`cu130+`) / `pruned_fp8_scaled` (`<13.0`) | `--lowvram` (context windows OFF by default for native `<= 362` frames / 15s) | ~37.3–39.5 GB (`fl2va` only) |
+| **< 20 GB (e.g. T4 15 GB)** | `pruned_int8_convrot` (`cu130+`) / `pruned_fp8_scaled` (`<13.0`) | `--lowvram` + `MiniMaxH3ContextWindows` (sequential warm-up + `carry_frames=22`) | ~37.3–39.5 GB (`fl2va` only) |
 
-> SageAttention (`--use-sage-attention`) is auto-enabled on Ampere+ (`sm_80+`) when `sageattention` is importable, and gracefully falls back to PyTorch native SDPA otherwise. You can always override manually via `--quant` / `--video-vae-quant` / `--text-encoder-quant`.
+> SageAttention (`--use-sage-attention`) is auto-enabled on Ampere+ (`sm_80+`) when `sageattention` is importable, and gracefully falls back to PyTorch native SDPA otherwise. You can always override manually via `--quant` / `--video-vae-quant` / `--text-encoder-quant` / `--context-windows`.
+>
+> `--context-windows {auto,on,off}` defaults to `auto` (disabled on `>= 20 GB` GPUs so native 15s / `<= 362`-frame `i2v`/`fl2v` clips sample in a single coherent pass without cross-window looping or ghosting). Pass `--context-windows on` only for very low VRAM (`< 20 GB`) or experimental long videos exceeding MiniMax H3's native 15s (`362` frames); when enabled, the runner configures `MiniMaxH3ContextWindows` with `sequential_steps = max(1, (steps * 2) // 3)`, `freenoise = False`, and `carry_frames = 22` to preserve temporal continuity across windows. (Note: `MiniMaxH3ImageToVideo` still embeds `first_frame` vision tokens into the shared `c_crossattn` conditioning, so single-pass sampling remains strongly preferred for `<= 362`-frame `i2v`/`fl2v` clips.)
 
 ### Exact `Comfy-Org/MiniMax-H3` Model Paths
 
@@ -91,7 +94,7 @@ python /content/colab-h3-runner/run_h3_jobs.py \
 ### 2B. Google Colab · Web Notebook (Google Drive Default + Live Progress + Auto-Unassign)
 
 Open [notebooks/run_manifest.ipynb](notebooks/run_manifest.ipynb) in Google Colab (select **A100**):
-- **Web defaults**: `WORKSPACE = "/content/drive/MyDrive/heroine_studio"`, `MOUNT_DRIVE = "auto"`, `SUMMARY_JSON = ""`, and `AUTO_UNASSIGN = True` (plus an outermost `try ... finally` safeguard in Cell 3 that runs `os.sync()`, sleeps 5s, and calls `google.colab.runtime.unassign()` when `AUTO_UNASSIGN=True` and `DRY_RUN=False`, even if the subprocess fails before starting).
+- **Web defaults**: `WORKSPACE = "/content/drive/MyDrive/heroine_studio"`, `MOUNT_DRIVE = "auto"`, `SUMMARY_JSON = ""`, and `AUTO_UNASSIGN = True`. Cell 3 does **not** pass `--auto-unassign` to the `run_h3_jobs.py` subprocess (which has no IPython kernel); instead, Cell 3's outer `try ... finally` executes `os.sync()`, sleeps 5s, and retries `google.colab.runtime.unassign()` up to 3 times when `AUTO_UNASSIGN=True` and `DRY_RUN=False`, even if the subprocess fails before starting.
 - **CLI overrides preserved**: setting `H3_WORKSPACE=/content/job_workspace`, `H3_MOUNT_DRIVE=auto` (or `never`), and `H3_AUTO_UNASSIGN=false` switches the exact same notebook into zero-click local workspace mode for `google-colab-cli`.
 - **Live cell streaming**: Cells 2 & 3 run subprocesses with `PYTHONUNBUFFERED=1` and line-by-line `subprocess.Popen` forwarding, so `git`, `colab_bootstrap.sh`, weight downloads, per-step sampling progress bars (`[█████░░░░░] 48% (12/25) | elapsed 1m12s | ETA 1m18s`), and stage timings (Video VAE, Audio VAE, ffmpeg stitch, atomic Drive write) stream directly into the Colab cell without needing a terminal.
 
@@ -174,7 +177,7 @@ All paths are POSIX relative paths under `--workspace`:
 - Atomic writes: outputs render to `/tmp`, then atomically rename into `<workspace>/<out_dir>/<tag>.mp4`.
 - Failures: single-job errors append JSON lines to `<manifest_dir>/_h3_video_failures.jsonl` without aborting remaining jobs.
 - Exit codes: `0` (all succeeded/skipped), `1` (partial job failures), `2` (CLI / preflight / fatal environment error).
-- `--auto-unassign`: outermost `finally` executes `os.sync()`, waits 5s for Drive flush, and calls `google.colab.runtime.unassign()` (ignored on non-Colab hosts); `notebooks/run_manifest.ipynb` Cell 3 also mirrors this safeguard in its own outer `try ... finally` when `AUTO_UNASSIGN=True` and `DRY_RUN=False`.
+- `--auto-unassign`: for direct CLI runs on Colab, outermost `finally` executes `os.sync()`, waits 5s for Drive flush, and calls `google.colab.runtime.unassign()` (ignored on non-Colab hosts). In `notebooks/run_manifest.ipynb`, Cell 3 intentionally omits `--auto-unassign` from the subprocess command and performs `os.sync()` + up to 3 retries of `runtime.unassign()` directly in the notebook kernel's outer `try ... finally`.
 
 ---
 

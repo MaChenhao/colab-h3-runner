@@ -206,8 +206,14 @@ def test_continue_from_prev_and_refine_upscale_and_context_windows() -> None:
     )
     g = build_segment_workflow(seg, plan, enable_context_windows=True)
 
-    # Context windows enabled
-    assert len(_nodes_by_type(g, NODE_CONTEXT_WINDOWS)) == 1
+    # Context windows enabled with sequential continuation (no FreeNoise repetition)
+    ctx_nodes = _nodes_by_type(g, NODE_CONTEXT_WINDOWS)
+    assert len(ctx_nodes) == 1
+    ctx_in = ctx_nodes[0][1]["inputs"]
+    assert ctx_in["freenoise"] is False
+    assert ctx_in["split_conds_to_windows"] is False
+    assert ctx_in["sequential_steps"] == 16
+    assert ctx_in["carry_frames"] == 22
 
     # Native MiniMaxH3AddGuide wired for BOTH Pass-1 and Pass-2 conditioning
     guides = _nodes_by_type(g, NODE_ADD_GUIDE)
@@ -239,3 +245,54 @@ def test_continue_from_prev_and_refine_upscale_and_context_windows() -> None:
     # Video decodes from sampler2, audio decodes from sampler1
     assert _nodes_by_type(g, NODE_VAE_DECODE)[0][1]["inputs"]["samples"] == [samplers[1][0], 0]
     assert _nodes_by_type(g, NODE_VAE_DECODE_AUDIO)[0][1]["inputs"]["samples"] == [samplers[0][0], 0]
+
+
+def test_15s_i2v_context_windows_uses_sequential_carry_and_disables_freenoise() -> None:
+    plan = _make_plan("i2v")
+    seg = SegmentSpec(
+        tag="v15s_i2v",
+        mode="i2v",
+        prompt="Dancer slowly turns beneath lanterns for 15 seconds",
+        width=1024,
+        height=576,
+        frames=362,
+        steps=25,
+        cfg=1.0,
+        seed=2026,
+        audio_mode="generate",
+        first_frame_upload="start.png",
+    )
+    g = build_segment_workflow(seg, plan, enable_context_windows=True)
+    ctx_nodes = _nodes_by_type(g, NODE_CONTEXT_WINDOWS)
+    assert len(ctx_nodes) == 1
+    ctx_in = ctx_nodes[0][1]["inputs"]
+    assert ctx_in["context_length"] == 124
+    assert ctx_in["context_overlap"] == 39
+    assert ctx_in["fuse_method"] == "pyramid"
+    assert ctx_in["freenoise"] is False
+    assert ctx_in["split_conds_to_windows"] is False
+    assert ctx_in["sequential_steps"] == 16
+    assert ctx_in["carry_frames"] == 22
+
+
+def test_context_windows_clamps_short_frame_count_to_valid_schema_grid() -> None:
+    plan = _make_plan("i2v")
+    seg = SegmentSpec(
+        tag="v_short",
+        mode="i2v",
+        prompt="Brief shimmer",
+        width=1024,
+        height=576,
+        frames=5,
+        steps=1,
+        cfg=1.0,
+        seed=7,
+        audio_mode="mute",
+        first_frame_upload="start.png",
+    )
+    g = build_segment_workflow(seg, plan, enable_context_windows=True)
+    ctx_in = _nodes_by_type(g, NODE_CONTEXT_WINDOWS)[0][1]["inputs"]
+    assert ctx_in["context_length"] == 22
+    assert ctx_in["context_overlap"] == 5
+    assert ctx_in["carry_frames"] == 5
+    assert ctx_in["sequential_steps"] == 1

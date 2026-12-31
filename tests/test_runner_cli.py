@@ -375,4 +375,156 @@ def test_zero_click_local_workspace_on_colab_a100_40gb_cu130(tmp_path: Path) -> 
     assert summary["gpu"]["torch_cuda_version"] == "13.0"
     assert summary["weight_plan"]["quant"] == "pruned_int8_convrot"
     assert summary["weight_plan"]["video_vae_quant"] == "int8_convrot"
+    assert summary["context_windows"] is False
     assert any("local directory" in line for line in logs)
+    assert any("context_windows=False" in line for line in logs)
+
+
+def test_l4_23034mb_defaults_context_windows_off_and_cli_overrides(tmp_path: Path) -> None:
+    ws, _ = _setup_workspace(tmp_path)
+    summary_auto = tmp_path / "summary_auto.json"
+    summary_on = tmp_path / "summary_on.json"
+    summary_off = tmp_path / "summary_off.json"
+    logs_auto: list[str] = []
+    logs_on: list[str] = []
+
+    l4_detector = lambda **_: build_gpu_profile(
+        "NVIDIA L4",
+        23034,
+        "8.9",
+        torch_cuda_version="13.0",
+        sage_attention=True,
+    )
+    t4_detector = lambda **_: build_gpu_profile(
+        "Tesla T4",
+        15360,
+        "7.5",
+        torch_cuda_version="12.4",
+        sage_attention=False,
+    )
+
+    code_auto = run_batch(
+        [
+            "--workspace",
+            str(ws),
+            "--manifest",
+            "queues/stage21.json",
+            "--indices",
+            "2",
+            "--comfy-dir",
+            str(tmp_path / "ComfyUI"),
+            "--summary-json",
+            str(summary_auto),
+            "--dry-run",
+        ],
+        gpu_detector=l4_detector,
+        log=logs_auto.append,
+    )
+    assert code_auto == EXIT_OK
+    assert json.loads(summary_auto.read_text(encoding="utf-8"))["context_windows"] is False
+    assert any("context_windows=False" in line for line in logs_auto)
+
+    code_on = run_batch(
+        [
+            "--workspace",
+            str(ws),
+            "--manifest",
+            "queues/stage21.json",
+            "--indices",
+            "2",
+            "--context-windows",
+            "on",
+            "--comfy-dir",
+            str(tmp_path / "ComfyUI"),
+            "--summary-json",
+            str(summary_on),
+            "--dry-run",
+        ],
+        gpu_detector=l4_detector,
+        log=logs_on.append,
+    )
+    assert code_on == EXIT_OK
+    assert json.loads(summary_on.read_text(encoding="utf-8"))["context_windows"] is True
+    assert any("context_windows=True" in line for line in logs_on)
+
+    code_off = run_batch(
+        [
+            "--workspace",
+            str(ws),
+            "--manifest",
+            "queues/stage21.json",
+            "--indices",
+            "2",
+            "--context-windows",
+            "off",
+            "--comfy-dir",
+            str(tmp_path / "ComfyUI"),
+            "--summary-json",
+            str(summary_off),
+            "--dry-run",
+        ],
+        gpu_detector=t4_detector,
+        log=lambda _: None,
+    )
+    assert code_off == EXIT_OK
+    assert json.loads(summary_off.read_text(encoding="utf-8"))["context_windows"] is False
+
+
+def test_context_windows_on_emits_sequential_node_in_live_graph(tmp_path: Path) -> None:
+    ws, _ = _setup_workspace(tmp_path)
+    captured_graphs: list[dict] = []
+
+    class FakeServer:
+        def __init__(self, **_kw):
+            pass
+
+        def start(self, log=print):
+            pass
+
+        def verify_required_nodes(self, nodes):
+            pass
+
+        def stop(self):
+            pass
+
+    class FakeClient:
+        def __init__(self, **_kw):
+            pass
+
+        def upload_image(self, path: Path) -> str:
+            return path.name
+
+        def run_workflow(self, graph: dict, dst_path: Path, **_kw) -> Path:
+            captured_graphs.append(graph)
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            dst_path.write_bytes(b"ok")
+            return dst_path
+
+    code = run_batch(
+        [
+            "--workspace",
+            str(ws),
+            "--manifest",
+            "queues/stage21.json",
+            "--indices",
+            "2",
+            "--context-windows",
+            "on",
+            "--comfy-dir",
+            str(tmp_path / "ComfyUI"),
+        ],
+        server_factory=lambda **kw: FakeServer(**kw),
+        client_factory=lambda **kw: FakeClient(**kw),
+        gpu_detector=lambda **_: build_gpu_profile(
+            "NVIDIA L4", 23034, "8.9", torch_cuda_version="13.0", sage_attention=True
+        ),
+        weight_stager=lambda *a, **kw: {},
+        log=lambda _: None,
+    )
+    assert code == EXIT_OK
+    assert len(captured_graphs) == 1
+    ctx_nodes = [n for n in captured_graphs[0].values() if n["class_type"] == "MiniMaxH3ContextWindows"]
+    assert len(ctx_nodes) == 1
+    assert ctx_nodes[0]["inputs"]["sequential_steps"] == 16
+    assert ctx_nodes[0]["inputs"]["freenoise"] is False
+    assert ctx_nodes[0]["inputs"]["carry_frames"] == 22

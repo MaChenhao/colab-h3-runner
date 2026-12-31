@@ -6,7 +6,11 @@ import importlib.util
 import subprocess
 from dataclasses import dataclass
 
-from .constants import SUPPORTED_QUANTS, SUPPORTED_VIDEO_VAE_QUANTS
+from .constants import (
+    SUPPORTED_CONTEXT_WINDOWS,
+    SUPPORTED_QUANTS,
+    SUPPORTED_VIDEO_VAE_QUANTS,
+)
 
 
 @dataclass(frozen=True)
@@ -87,7 +91,9 @@ def build_gpu_profile(
         + `nvfp4_awq` Qwen3-VL (14.61 GB) — official Comfy-Org cu130 recommendation (~37.3 GB).
       - Without cu130: falls back cleanly to `pruned_fp8_scaled` + `fp16` video VAE.
       - Adds `--reserve-vram 2.0` so ComfyUI async offloading smoothly utilizes host RAM.
-    - < 36 GB VRAM (24GB L4 / 3090 / 4090): same cu130 quant logic + `--lowvram` + context windows.
+    - 20-35 GB VRAM (24GB L4 23034 MiB / 3090 / 4090): same cu130 quant logic + `--lowvram`,
+      with context windows OFF by default for native <= 362-frame (15s) MiniMax H3 clips.
+    - < 20 GB VRAM (e.g. T4 15GB): same cu130 quant logic + `--lowvram` + context windows.
     """
     sage_ok = (
         False
@@ -122,7 +128,7 @@ def build_gpu_profile(
             recommended_quant = "pruned_fp8_scaled"
             recommended_vae = "fp16"
         args.append("--lowvram")
-        enable_ctx = True
+        enable_ctx = vram_mb < 20_000
 
     if sage_ok:
         args.append("--use-sage-attention")
@@ -162,6 +168,19 @@ def resolve_video_vae_quant_choice(requested_vae: str, gpu_profile: GPUProfile |
     if gpu_profile is None:
         return "int8_convrot"
     return gpu_profile.recommended_video_vae_quant
+
+
+def resolve_context_windows_choice(requested: str, gpu_profile: GPUProfile | None) -> bool:
+    """Resolve '--context-windows' ('auto'|'on'|'off') to a boolean flag."""
+    if requested not in SUPPORTED_CONTEXT_WINDOWS:
+        raise ValueError(
+            f"Unsupported context_windows {requested!r}; expected one of {SUPPORTED_CONTEXT_WINDOWS}"
+        )
+    if requested == "on":
+        return True
+    if requested == "off":
+        return False
+    return gpu_profile.enable_context_windows if gpu_profile is not None else False
 
 
 def detect_gpu_profile(*, force_no_sage: bool = False) -> GPUProfile | None:

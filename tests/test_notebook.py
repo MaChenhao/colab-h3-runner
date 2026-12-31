@@ -97,6 +97,7 @@ def test_notebook_cell3_uses_streaming_popen_and_outer_unassign_finally(
     assert "PYTHONUNBUFFERED" in src
     assert "flush=True" in src
     assert "subprocess.run(" not in src
+    assert "--auto-unassign" not in src
     assert "finally:" in src
     assert "runtime.unassign()" in src
 
@@ -140,6 +141,35 @@ def test_notebook_cell3_uses_streaming_popen_and_outer_unassign_finally(
         exec(src, dict(base_ns))
     assert events == ["sync", "sleep:5", "unassign"]
 
+    # When runtime.unassign() fails twice and succeeds on attempt 3, Cell 3 retries up to 3 times.
+    events.clear()
+    attempts = [0]
+
+    def flaky_unassign() -> None:
+        attempts[0] += 1
+        events.append(f"unassign:{attempts[0]}")
+        if attempts[0] < 3:
+            raise RuntimeError("Unable to request VM unassignment.")
+
+    fake_runtime.unassign = flaky_unassign
+    with pytest.raises(RuntimeError, match="boom before child started"):
+        exec(src, dict(base_ns))
+    assert events == ["sync", "sleep:5", "unassign:1", "sleep:5", "unassign:2", "sleep:5", "unassign:3"]
+
+    # When all 3 attempts fail, Cell 3 does not mask the original exception or retry past 3.
+    events.clear()
+    attempts[0] = 0
+
+    def always_fail_unassign() -> None:
+        attempts[0] += 1
+        events.append(f"unassign:{attempts[0]}")
+        raise RuntimeError("Unable to request VM unassignment.")
+
+    fake_runtime.unassign = always_fail_unassign
+    with pytest.raises(RuntimeError, match="boom before child started"):
+        exec(src, dict(base_ns))
+    assert events == ["sync", "sleep:5", "unassign:1", "sleep:5", "unassign:2", "sleep:5", "unassign:3"]
+
     # When DRY_RUN=True, outer finally must NOT unassign even if AUTO_UNASSIGN=True
     events.clear()
     dry_ns = dict(base_ns, DRY_RUN=True, AUTO_UNASSIGN=True)
@@ -153,3 +183,57 @@ def test_notebook_cell3_uses_streaming_popen_and_outer_unassign_finally(
     with pytest.raises(RuntimeError, match="boom before child started"):
         exec(src, no_unassign_ns)
     assert events == []
+
+
+def test_notebook_cell3_never_passes_auto_unassign_to_subprocess(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    nb = _load_notebook()
+    src = _cell_source(nb, 3)
+
+    captured_cmds: list[list[str]] = []
+    events: list[str] = []
+
+    fake_runtime = types.SimpleNamespace(unassign=lambda: events.append("unassign"))
+    fake_colab = types.SimpleNamespace(runtime=fake_runtime)
+    fake_google = types.SimpleNamespace(colab=fake_colab)
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.colab", fake_colab)
+
+    import io as real_io
+    import os as real_os
+    import subprocess as real_subprocess
+    import time as real_time
+
+    monkeypatch.setattr(real_os, "sync", lambda: events.append("sync"), raising=False)
+    monkeypatch.setattr(real_time, "sleep", lambda s: events.append(f"sleep:{int(s)}"))
+
+    class DummyProc:
+        def __init__(self, cmd, **_kw):
+            captured_cmds.append(list(cmd))
+            self.stdout = real_io.StringIO("ok\n")
+
+        def wait(self) -> int:
+            return 0
+
+    monkeypatch.setattr(real_subprocess, "Popen", DummyProc)
+
+    ns = {
+        "WORKSPACE": "/content/drive/MyDrive/heroine_studio",
+        "MANIFEST": "_flow_queues/stage21_videos.json",
+        "INDICES": "",
+        "SKIP_EXISTING": True,
+        "SNAP_FRAMES": False,
+        "KEEP_PARTS": False,
+        "QUANT": "auto",
+        "VIDEO_VAE_QUANT": "auto",
+        "MODEL_CACHE_DIR": "",
+        "SUMMARY_JSON": "",
+        "DRY_RUN": False,
+        "AUTO_UNASSIGN": True,
+    }
+    exec(src, ns)
+
+    assert len(captured_cmds) == 1
+    assert "--auto-unassign" not in captured_cmds[0]
+    assert events == ["sync", "sleep:5", "unassign"]

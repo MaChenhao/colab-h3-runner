@@ -25,6 +25,7 @@ SUPPORTED_QUANTS = (
 )
 SUPPORTED_TEXT_ENCODER_QUANTS = ("nvfp4_awq", "int8_convrot", "bf16")
 SUPPORTED_VIDEO_VAE_QUANTS = ("auto", "fp16", "int8_convrot")
+SUPPORTED_CONTEXT_WINDOWS = ("auto", "on", "off")
 
 # Video geometry & temporal constraints (ComfyUI nodes_minimax_h3.py)
 REQUIRED_FPS = 24

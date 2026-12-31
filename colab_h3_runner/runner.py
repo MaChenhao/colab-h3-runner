@@ -31,6 +31,7 @@ from .constants import (
     NODE_SAVE_VIDEO,
     NODE_VAE_DECODE,
     NODE_VAE_DECODE_AUDIO,
+    SUPPORTED_CONTEXT_WINDOWS,
     SUPPORTED_QUANTS,
     SUPPORTED_TEXT_ENCODER_QUANTS,
     SUPPORTED_VIDEO_VAE_QUANTS,
@@ -38,6 +39,7 @@ from .constants import (
 from .gpu_profile import (
     GPUProfile,
     detect_gpu_profile,
+    resolve_context_windows_choice,
     resolve_quant_choice,
     resolve_video_vae_quant_choice,
 )
@@ -681,6 +683,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="MiniMax H3 Video VAE precision (default: auto -> int8_convrot on cu130 <=48GB, fp16 otherwise).",
     )
     parser.add_argument(
+        "--context-windows",
+        default="auto",
+        choices=SUPPORTED_CONTEXT_WINDOWS,
+        help=(
+            "MiniMaxH3ContextWindows override (default: auto -> enabled only on <20GB VRAM; "
+            "off on >=20GB GPUs such as L4 24GB and A100 for native <=362-frame clips). "
+            "Use 'on' for very low VRAM or videos longer than 15s (362 frames)."
+        ),
+    )
+    parser.add_argument(
         "--no-sage-attention",
         action="store_true",
         help="Disable automatic --use-sage-attention even if sageattention is installed.",
@@ -828,6 +840,7 @@ def run_batch(
         gpu_profile = gpu_detector(force_no_sage=args.no_sage_attention)
         resolved_quant = resolve_quant_choice(args.quant, gpu_profile)
         resolved_video_vae = resolve_video_vae_quant_choice(args.video_vae_quant, gpu_profile)
+        enable_ctx = resolve_context_windows_choice(args.context_windows, gpu_profile)
         weight_plan = build_weight_plan(
             pending_jobs,
             quant=resolved_quant,
@@ -840,11 +853,12 @@ def run_batch(
                 f"[gpu] {gpu_profile.name} ({gpu_profile.vram_gb} GB VRAM, sm={gpu_profile.compute_capability}, "
                 f"torch_cuda={gpu_profile.torch_cuda_version}, sage={gpu_profile.sage_attention_available}) "
                 f"-> quant={resolved_quant}, video_vae={resolved_video_vae}, "
-                f"comfy_args={list(gpu_profile.comfy_extra_args)}"
+                f"context_windows={enable_ctx}, comfy_args={list(gpu_profile.comfy_extra_args)}"
             )
         else:
             log(
-                f"[gpu] no NVIDIA GPU detected -> quant={resolved_quant}, video_vae={resolved_video_vae}"
+                f"[gpu] no NVIDIA GPU detected -> quant={resolved_quant}, "
+                f"video_vae={resolved_video_vae}, context_windows={enable_ctx}"
             )
 
         log(
@@ -856,7 +870,6 @@ def run_batch(
 
         # Dry-run: also verify workflow graph construction for every pending job and exit 0
         if args.dry_run:
-            enable_ctx = gpu_profile.enable_context_windows if gpu_profile else False
             for job in pending_jobs:
                 if job.mode == "mid_peak":
                     p1, p2 = split_mid_peak_segments(
@@ -909,6 +922,7 @@ def run_batch(
                         manifest=manifest,
                         manifest_path=manifest_path,
                         dry_run=True,
+                        enable_context_windows=enable_ctx,
                         gpu_profile=gpu_profile,
                         weight_plan=weight_plan,
                         results=results,
@@ -929,6 +943,7 @@ def run_batch(
                         manifest=manifest,
                         manifest_path=manifest_path,
                         dry_run=False,
+                        enable_context_windows=enable_ctx,
                         gpu_profile=gpu_profile,
                         weight_plan=weight_plan,
                         results=results,
@@ -990,7 +1005,6 @@ def run_batch(
             )
 
         failures_jsonl = manifest_path.parent / "_h3_video_failures.jsonl"
-        enable_ctx = gpu_profile.enable_context_windows if gpu_profile else False
         failed_count = 0
 
         for job in pending_jobs:
@@ -1049,6 +1063,7 @@ def run_batch(
                     manifest=manifest,
                     manifest_path=manifest_path,
                     dry_run=False,
+                    enable_context_windows=enable_ctx,
                     gpu_profile=gpu_profile,
                     weight_plan=weight_plan,
                     results=results,
@@ -1073,6 +1088,7 @@ def _build_summary_payload(
     manifest: Manifest,
     manifest_path: Path,
     dry_run: bool,
+    enable_context_windows: bool,
     gpu_profile: GPUProfile | None,
     weight_plan: WeightPlan,
     results: list[JobRunResult],
@@ -1090,6 +1106,7 @@ def _build_summary_payload(
         "stage": manifest.stage,
         "manifest": str(manifest_path),
         "dry_run": dry_run,
+        "context_windows": enable_context_windows,
         "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
         "elapsed_seconds": round(elapsed_seconds, 3),
         "gpu": (

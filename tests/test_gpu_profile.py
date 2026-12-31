@@ -5,9 +5,11 @@ from __future__ import annotations
 from colab_h3_runner.gpu_profile import (
     build_gpu_profile,
     is_cu130_or_newer,
+    resolve_context_windows_choice,
     resolve_quant_choice,
     resolve_video_vae_quant_choice,
 )
+import pytest
 
 
 def test_cu130_version_detection() -> None:
@@ -67,18 +69,57 @@ def test_a100_80gb_profile() -> None:
     assert prof.enable_context_windows is False
 
 
-def test_24gb_profile_enables_lowvram_and_context_windows() -> None:
-    prof = build_gpu_profile(
+def test_24gb_profile_enables_lowvram_without_context_windows() -> None:
+    # Real Colab NVIDIA L4 reports 23034 MiB VRAM
+    l4 = build_gpu_profile(
         "NVIDIA L4",
-        24576,
+        23034,
         "8.9",
         torch_cuda_version="13.0",
         sage_attention=True,
     )
-    assert prof.recommended_quant == "pruned_int8_convrot"
-    assert "--lowvram" in prof.comfy_extra_args
-    assert "--use-sage-attention" in prof.comfy_extra_args
-    assert prof.enable_context_windows is True
+    assert l4.recommended_quant == "pruned_int8_convrot"
+    assert l4.recommended_video_vae_quant == "int8_convrot"
+    assert "--lowvram" in l4.comfy_extra_args
+    assert "--use-sage-attention" in l4.comfy_extra_args
+    assert l4.enable_context_windows is False
+
+    rtx = build_gpu_profile(
+        "NVIDIA GeForce RTX 4090",
+        24576,
+        "8.9",
+        torch_cuda_version="12.4",
+        sage_attention=True,
+    )
+    assert rtx.recommended_quant == "pruned_fp8_scaled"
+    assert "--lowvram" in rtx.comfy_extra_args
+    assert rtx.enable_context_windows is False
+
+
+def test_under_20gb_profile_enables_context_windows() -> None:
+    t4 = build_gpu_profile(
+        "Tesla T4",
+        15360,
+        "7.5",
+        torch_cuda_version="12.4",
+        sage_attention=False,
+    )
+    assert "--lowvram" in t4.comfy_extra_args
+    assert t4.enable_context_windows is True
+
+
+def test_resolve_context_windows_choice() -> None:
+    l4 = build_gpu_profile("NVIDIA L4", 23034, "8.9", torch_cuda_version="13.0", sage_attention=True)
+    t4 = build_gpu_profile("Tesla T4", 15360, "7.5", torch_cuda_version="12.4", sage_attention=False)
+
+    assert resolve_context_windows_choice("auto", l4) is False
+    assert resolve_context_windows_choice("auto", t4) is True
+    assert resolve_context_windows_choice("auto", None) is False
+    assert resolve_context_windows_choice("on", l4) is True
+    assert resolve_context_windows_choice("on", None) is True
+    assert resolve_context_windows_choice("off", t4) is False
+    with pytest.raises(ValueError, match="Unsupported context_windows"):
+        resolve_context_windows_choice("invalid", l4)
 
 
 def test_pre_ampere_and_force_no_sage() -> None:
