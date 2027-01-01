@@ -28,7 +28,7 @@ ComfyUI, Python environments, and model weights always stay on fast local SSD (`
 
 ## Colab A100 (40GB / 80GB) Weight & Quantization Strategy
 
-Verified live Colab A100 environment: **A100-SXM4-40GB + 83.5 GB RAM + 235 GB `/content` SSD + Python 3.13.18 + PyTorch 2.14.1+cu130**. `scripts/colab_bootstrap.sh` detects and **reuses Colab's preinstalled CUDA PyTorch directly** (filtering `torch`/`torchvision`/`torchaudio` out of `ComfyUI/requirements.txt`) so zero time is wasted reinstalling CUDA/torch.
+Verified live Colab A100 environment: **A100-SXM4-40GB + 83.5 GB RAM + 235 GB `/content` SSD + Python 3.13.18 + PyTorch 2.14.1+cu130**. `scripts/colab_bootstrap.sh` detects and **reuses Colab's preinstalled CUDA PyTorch directly** (filtering `torch`/`torchvision`/`torchaudio` out of `ComfyUI/requirements.txt`), skips WebUI-only packages (`comfyui-frontend-package`, `comfyui-workflow-templates*`, `comfyui-embedded-docs`; ~729 MB compressed wheels) by default via an empty `--front-end-root` (override with `INSTALL_COMFY_UI_PACKAGES=1`), and installs with `uv pip install --system --no-cache` when available (or `python3 -m pip install --no-cache-dir` fallback) to avoid double-writing `overlayfs` caches.
 
 All weights are pulled on demand from [`Comfy-Org/MiniMax-H3`](https://huggingface.co/Comfy-Org/MiniMax-H3) with `HF_HUB_ENABLE_HF_TRANSFER=1` **only for jobs remaining after `--indices` and `--skip-existing`**.
 

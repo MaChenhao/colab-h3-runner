@@ -24,6 +24,9 @@ from .gpu_profile import GPUProfile
 from .manifest import VideoJob
 
 
+HEADLESS_WEB_ROOT_NAME = "web_headless"
+
+
 class ComfyServerError(RuntimeError):
     """Raised when headless ComfyUI fails to start, become healthy, or expose required nodes."""
 
@@ -66,12 +69,19 @@ class ComfyUIServer:
         self.extra_args = list(extra_args)
         self.log_path = log_path
         self.startup_timeout = startup_timeout
+        self.headless_web_root = self.comfy_dir / HEADLESS_WEB_ROOT_NAME
         self._proc: subprocess.Popen[str] | None = None
         self._log_file = None
 
     @property
     def base_url(self) -> str:
         return f"http://{self.host}:{self.port}"
+
+    def _has_custom_front_end_root(self) -> bool:
+        return any(
+            arg == "--front-end-root" or arg.startswith("--front-end-root=")
+            for arg in self.extra_args
+        )
 
     def build_command(self) -> list[str]:
         main_py = self.comfy_dir / "main.py"
@@ -85,6 +95,11 @@ class ComfyUIServer:
             "--disable-auto-launch",
             "--disable-metadata",
         ]
+        # ComfyUI >= 0.30.0 exits if comfyui-frontend-package is absent and
+        # --front-end-root is unset. Passing an empty directory bypasses
+        # FrontendManager.init_frontend() while keeping all API endpoints working.
+        if not self._has_custom_front_end_root():
+            cmd.extend(["--front-end-root", str(self.headless_web_root)])
         if self.gpu_profile is not None:
             cmd.extend(self.gpu_profile.comfy_extra_args)
         cmd.extend(self.extra_args)
@@ -107,6 +122,9 @@ class ComfyUIServer:
             raise ComfyServerError(
                 f"ComfyUI main.py not found at {main_py}. Run scripts/colab_bootstrap.sh first."
             )
+
+        if not self._has_custom_front_end_root():
+            self.headless_web_root.mkdir(parents=True, exist_ok=True)
 
         cmd = self.build_command()
         log(f"[comfy] starting headless server: {' '.join(cmd)}")
