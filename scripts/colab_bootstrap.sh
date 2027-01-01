@@ -57,6 +57,8 @@ py_install() {
   fi
 }
 
+FILTERED_REQS=""
+
 main() {
   local COMFY_DIR="${COMFY_DIR:-/content/ComfyUI}"
   local RUNNER_DIR="${RUNNER_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -119,9 +121,8 @@ main() {
   fi
 
   echo "[bootstrap] installing ComfyUI & runner Python dependencies via ${INSTALLER}..."
-  local FILTERED_REQS
   FILTERED_REQS="$(mktemp /tmp/comfy_reqs_filtered.XXXXXX.txt)"
-  trap 'rm -f "${FILTERED_REQS}"' EXIT
+  trap 'if [[ -n "${FILTERED_REQS:-}" ]]; then rm -f "${FILTERED_REQS}"; fi' EXIT
   filter_comfy_requirements "${COMFY_DIR}/requirements.txt" "${FILTERED_REQS}" "${HAS_PREINSTALLED_CUDA_TORCH}" "${STRIP_UI_PACKAGES}"
 
   local ORIG_COUNT FILTERED_COUNT SKIPPED_COUNT
@@ -131,6 +132,8 @@ main() {
   echo "[bootstrap] filtered ${SKIPPED_COUNT} requirement line(s) (strip_torch=${HAS_PREINSTALLED_CUDA_TORCH}, strip_ui=${STRIP_UI_PACKAGES})"
 
   py_install -r "${FILTERED_REQS}"
+  rm -f "${FILTERED_REQS}"
+  FILTERED_REQS=""
   py_install --no-deps -e "${RUNNER_DIR}"
   py_install "Pillow>=10.0.0" "requests>=2.31.0" "websocket-client>=1.7.0" "huggingface_hub>=0.25.0" "hf_transfer>=0.1.8" "av>=12.0.0"
 

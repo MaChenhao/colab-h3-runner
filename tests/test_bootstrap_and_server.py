@@ -296,6 +296,88 @@ def test_bootstrap_script_contains_no_bare_pip_install() -> None:
             )
 
 
+def test_bootstrap_script_exits_cleanly_and_cleans_up_filtered_reqs(tmp_path: Path) -> None:
+    bash = _find_bash()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    comfy_dir = tmp_path / "ComfyUI"
+    (comfy_dir / ".git").mkdir(parents=True)
+    (comfy_dir / "comfy_extras").mkdir(parents=True)
+    (comfy_dir / "comfy_extras" / "nodes_minimax_h3.py").write_text("# stub\n", encoding="utf-8")
+    (comfy_dir / "requirements.txt").write_text(SAMPLE_COMFY_REQUIREMENTS, encoding="utf-8")
+    runner_dir = tmp_path / "runner"
+    runner_dir.mkdir()
+
+    req_path_log = tmp_path / "filtered_req_path.txt"
+    bash_req_log = _to_bash_path(req_path_log)
+
+    def write_stub(name: str, body: str) -> None:
+        stub = bin_dir / name
+        stub.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        stub.chmod(0o755)
+
+    write_stub("ffmpeg", 'echo "ffmpeg version stub"')
+    write_stub("nvidia-smi", 'echo "NVIDIA L4, 23034 MiB, 550.0, 8.9"')
+    write_stub("git", "exit 0")
+    write_stub("python3", "exit 0")
+    write_stub(
+        "uv",
+        "\n".join(
+            [
+                'while [ "$#" -gt 0 ]; do',
+                '  if [ "$1" = "-r" ] && [ "$#" -ge 2 ]; then',
+                '    test -f "$2" || exit 97',
+                f'    printf "%s" "$2" > "{bash_req_log}"',
+                "    shift 2",
+                "    continue",
+                "  fi",
+                "  shift",
+                "done",
+                "exit 0",
+            ]
+        ),
+    )
+
+    bash_bin = _to_bash_path(bin_dir)
+    bash_script = _to_bash_path(BOOTSTRAP_SCRIPT)
+    bash_comfy = _to_bash_path(comfy_dir)
+    bash_runner = _to_bash_path(runner_dir)
+
+    proc = subprocess.run(
+        [
+            bash,
+            "-c",
+            (
+                'export PATH="$1:$PATH"; '
+                'export COMFY_DIR="$2" RUNNER_DIR="$3" INSTALL_SAGE_ATTENTION=0; '
+                'exec bash "$4"'
+            ),
+            "_",
+            bash_bin,
+            bash_comfy,
+            bash_runner,
+            bash_script,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert "unbound variable" not in proc.stderr
+    assert "[bootstrap] ready!" in proc.stdout
+
+    captured_path = req_path_log.read_text(encoding="utf-8").strip()
+    assert captured_path.startswith("/tmp/comfy_reqs_filtered.")
+    check_removed = subprocess.run(
+        [bash, "-c", 'test ! -e "$1"', "_", captured_path],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert check_removed.returncode == 0, f"Filtered requirements temp file was not removed: {captured_path}"
+
+
 def test_comfy_server_passes_empty_front_end_root_by_default_and_creates_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
