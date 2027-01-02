@@ -52,6 +52,8 @@ def test_notebook_cell1_defaults_point_to_drive_and_auto_unassign(monkeypatch: p
     assert ns["SUMMARY_JSON"] == ""
     assert ns["AUTO_UNASSIGN"] is True
     assert ns["DRY_RUN"] is False
+    assert ns["TURBO"] == "off"
+    assert ns["STEPS"] == 0
 
 
 def test_notebook_cell1_preserves_cli_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -61,6 +63,8 @@ def test_notebook_cell1_preserves_cli_env_overrides(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("H3_AUTO_UNASSIGN", "false")
     monkeypatch.setenv("H3_DRY_RUN", "true")
     monkeypatch.setenv("H3_INDICES", "1-3")
+    monkeypatch.setenv("H3_TURBO", "lightx2v_4step")
+    monkeypatch.setenv("H3_STEPS", "6")
 
     nb = _load_notebook()
     ns: dict = {}
@@ -72,6 +76,8 @@ def test_notebook_cell1_preserves_cli_env_overrides(monkeypatch: pytest.MonkeyPa
     assert ns["AUTO_UNASSIGN"] is False
     assert ns["DRY_RUN"] is True
     assert ns["INDICES"] == "1-3"
+    assert ns["TURBO"] == "lightx2v_4step"
+    assert ns["STEPS"] == 6
 
 
 def test_notebook_cell2_uses_streaming_popen_and_unbuffered_env() -> None:
@@ -132,6 +138,8 @@ def test_notebook_cell3_uses_streaming_popen_and_outer_unassign_finally(
         "KEEP_PARTS": False,
         "QUANT": "auto",
         "VIDEO_VAE_QUANT": "auto",
+        "TURBO": "off",
+        "STEPS": 0,
         "MODEL_CACHE_DIR": "",
         "SUMMARY_JSON": "",
         "DRY_RUN": False,
@@ -227,6 +235,8 @@ def test_notebook_cell3_never_passes_auto_unassign_to_subprocess(
         "KEEP_PARTS": False,
         "QUANT": "auto",
         "VIDEO_VAE_QUANT": "auto",
+        "TURBO": "off",
+        "STEPS": 0,
         "MODEL_CACHE_DIR": "",
         "SUMMARY_JSON": "",
         "DRY_RUN": False,
@@ -236,4 +246,17 @@ def test_notebook_cell3_never_passes_auto_unassign_to_subprocess(
 
     assert len(captured_cmds) == 1
     assert "--auto-unassign" not in captured_cmds[0]
+    assert "--turbo" not in captured_cmds[0]
+    assert "--steps" not in captured_cmds[0]
     assert events == ["sync", "sleep:5", "unassign"]
+
+    # When TURBO and STEPS are set, Cell 3 forwards them without --auto-unassign
+    captured_cmds.clear()
+    events.clear()
+    ns_turbo = dict(ns, TURBO="lightx2v_4step", STEPS=6)
+    exec(src, ns_turbo)
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    assert "--auto-unassign" not in cmd
+    assert cmd[cmd.index("--turbo") + 1] == "lightx2v_4step"
+    assert cmd[cmd.index("--steps") + 1] == "6"

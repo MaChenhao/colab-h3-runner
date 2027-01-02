@@ -283,6 +283,7 @@ def test_bootstrap_script_contains_no_bare_pip_install() -> None:
     text = BOOTSTRAP_SCRIPT.read_text(encoding="utf-8")
     assert "INSTALL_COMFY_UI_PACKAGES" in text
     assert "comfy_extras/nodes_minimax_h3.py" in text
+    assert "models/loras" in text
     assert "sageattention" in text
     assert "--no-cache-dir" in text
     assert "--no-cache" in text

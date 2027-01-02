@@ -10,6 +10,9 @@ from typing import Any
 
 from .constants import (
     CANVAS_MULTIPLE,
+    DEFAULT_SAMPLER,
+    DEFAULT_SCHEDULER,
+    DEFAULT_STEPS,
     FRAME_GRID_OFFSET,
     FRAME_GRID_STEP,
     MANIFEST_SCHEMA,
@@ -20,6 +23,8 @@ from .constants import (
     SUPPORTED_AUDIO_MODES,
     SUPPORTED_FRAME_FITS,
     SUPPORTED_MODES,
+    SUPPORTED_TURBO_PRESETS,
+    resolve_turbo_variant,
 )
 
 TAG_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -167,6 +172,12 @@ class VideoJob:
     continue_from_prev: bool = False
     ref_image_size: str = "match"
     upscale_factor: float = 1.5
+    turbo: str = "off"
+    sampler: str = DEFAULT_SAMPLER
+    scheduler: str = DEFAULT_SCHEDULER
+    lora_strength: float | None = None
+    shift_video: float | None = None
+    shift_audio: float | None = None
 
     def output_relpath(self) -> str:
         return str(PurePosixPath(self.out_dir) / f"{self.tag}.mp4")
@@ -282,6 +293,15 @@ def validate_manifest_data(
     if "negative_prompt" in defaults and defaults["negative_prompt"] not in (None, ""):
         errors.append("defaults.negative_prompt: MiniMax H3 does not support negative_prompt")
 
+    defaults_turbo = defaults.get("turbo", "off")
+    if defaults_turbo is None:
+        defaults_turbo = "off"
+    if not isinstance(defaults_turbo, str) or defaults_turbo not in SUPPORTED_TURBO_PRESETS:
+        errors.append(
+            f"defaults.turbo: must be one of {SUPPORTED_TURBO_PRESETS}, got {defaults_turbo!r}"
+        )
+        defaults_turbo = "off"
+
     raw_jobs = raw.get("jobs")
     if not isinstance(raw_jobs, list) or len(raw_jobs) == 0:
         errors.append("jobs: must be a non-empty JSON array")
@@ -369,10 +389,86 @@ def validate_manifest_data(
         frames_raw = merged.get("frames", 124)
         frames = _validate_frame_field(frames_raw, "frames", ctx, snap_frames, errors, snap_notes)
 
-        # steps & cfg
-        steps = merged.get("steps", 25)
+        # turbo, steps, sampler, scheduler, lora_strength, shifts
+        raw_entry_turbo = entry.get("turbo") if "turbo" in entry else None
+        if "turbo" in entry:
+            turbo_raw = "off" if raw_entry_turbo is None else raw_entry_turbo
+            turbo_from_entry = True
+        else:
+            turbo_raw = defaults_turbo
+            turbo_from_entry = False
+
+        if not isinstance(turbo_raw, str) or turbo_raw not in SUPPORTED_TURBO_PRESETS:
+            errors.append(
+                f"{ctx}.turbo: must be one of {SUPPORTED_TURBO_PRESETS}, got {turbo_raw!r}"
+            )
+            turbo = "off"
+        else:
+            turbo = turbo_raw
+
+        turbo_changed_by_entry = turbo_from_entry and turbo != defaults_turbo
+        turbo_variant = (
+            resolve_turbo_variant(turbo, mode)
+            if turbo != "off" and mode in SUPPORTED_MODES
+            else None
+        )
+        if turbo != "off" and mode in SUPPORTED_MODES and turbo_variant is None:
+            errors.append(
+                f"{ctx}.turbo: preset {turbo!r} is not supported for mode {mode!r}"
+            )
+
+        if "steps" in entry:
+            steps = entry["steps"]
+        elif turbo_changed_by_entry:
+            steps = turbo_variant.default_steps if turbo_variant is not None else DEFAULT_STEPS
+        elif "steps" in defaults:
+            steps = defaults["steps"]
+        else:
+            steps = turbo_variant.default_steps if turbo_variant is not None else DEFAULT_STEPS
         if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
             errors.append(f"{ctx}.steps: must be a positive integer, got {steps!r}")
+
+        if "sampler" in entry and entry["sampler"] is not None:
+            sampler = entry["sampler"]
+        elif turbo_changed_by_entry:
+            sampler = turbo_variant.sampler if turbo_variant is not None else DEFAULT_SAMPLER
+        elif defaults.get("sampler") is not None:
+            sampler = defaults["sampler"]
+        else:
+            sampler = turbo_variant.sampler if turbo_variant is not None else DEFAULT_SAMPLER
+        if not isinstance(sampler, str) or not sampler.strip():
+            errors.append(f"{ctx}.sampler: must be a non-empty string, got {sampler!r}")
+            sampler = DEFAULT_SAMPLER
+
+        scheduler = (
+            turbo_variant.scheduler if turbo_variant is not None else DEFAULT_SCHEDULER
+        )
+        shift_video = turbo_variant.shift_video if turbo_variant is not None else None
+        shift_audio = turbo_variant.shift_audio if turbo_variant is not None else None
+
+        if "lora_strength" in entry and entry["lora_strength"] is not None:
+            raw_lora_strength: Any = entry["lora_strength"]
+        elif turbo_changed_by_entry:
+            raw_lora_strength = turbo_variant.lora_strength if turbo_variant is not None else None
+        elif defaults.get("lora_strength") is not None:
+            raw_lora_strength = defaults["lora_strength"]
+        else:
+            raw_lora_strength = turbo_variant.lora_strength if turbo_variant is not None else None
+
+        lora_strength: float | None
+        if raw_lora_strength is None:
+            lora_strength = None
+        elif (
+            not isinstance(raw_lora_strength, (int, float))
+            or isinstance(raw_lora_strength, bool)
+            or float(raw_lora_strength) <= 0
+        ):
+            errors.append(
+                f"{ctx}.lora_strength: must be a positive number, got {raw_lora_strength!r}"
+            )
+            lora_strength = turbo_variant.lora_strength if turbo_variant is not None else None
+        else:
+            lora_strength = float(raw_lora_strength) if turbo != "off" else None
 
         cfg = merged.get("cfg", 1.0)
         if not isinstance(cfg, (int, float)) or isinstance(cfg, bool) or cfg <= 0:
@@ -564,6 +660,12 @@ def validate_manifest_data(
             continue_from_prev=continue_from_prev,
             ref_image_size=ref_image_size,
             upscale_factor=upscale_factor,
+            turbo=turbo,
+            sampler=sampler,
+            scheduler=scheduler,
+            lora_strength=lora_strength,
+            shift_video=shift_video,
+            shift_audio=shift_audio,
         )
 
         # File existence check if workspace is provided

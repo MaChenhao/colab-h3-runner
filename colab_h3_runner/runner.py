@@ -20,6 +20,9 @@ from .constants import (
     DEFAULT_COMFY_DIR,
     DEFAULT_COMFY_HOST,
     DEFAULT_COMFY_PORT,
+    DEFAULT_SAMPLER,
+    DEFAULT_SCHEDULER,
+    DEFAULT_STEPS,
     EXIT_FATAL_ERROR,
     EXIT_OK,
     EXIT_PARTIAL_FAILURE,
@@ -34,7 +37,9 @@ from .constants import (
     SUPPORTED_CONTEXT_WINDOWS,
     SUPPORTED_QUANTS,
     SUPPORTED_TEXT_ENCODER_QUANTS,
+    SUPPORTED_TURBO_PRESETS,
     SUPPORTED_VIDEO_VAE_QUANTS,
+    resolve_turbo_variant,
 )
 from .gpu_profile import (
     GPUProfile,
@@ -351,6 +356,10 @@ class JobRunResult:
     seconds: float = 0.0
     error: str | None = None
     parts: list[str] = field(default_factory=list)
+    turbo: str = "off"
+    sampler: str = DEFAULT_SAMPLER
+    steps: int = DEFAULT_STEPS
+    lora: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -360,12 +369,86 @@ class JobRunResult:
             "status": self.status,
             "output": self.output,
             "seconds": round(self.seconds, 3),
+            "turbo": self.turbo,
+            "sampler": self.sampler,
+            "steps": self.steps,
+            "lora": self.lora,
         }
         if self.error is not None:
             d["error"] = self.error
         if self.parts:
             d["parts"] = self.parts
         return d
+
+
+def _job_lora_filename(job: VideoJob) -> str | None:
+    if job.turbo == "off":
+        return None
+    variant = resolve_turbo_variant(job.turbo, job.mode)
+    return variant.model.filename if variant is not None else None
+
+
+def _format_job_turbo_info(job: VideoJob) -> str:
+    lora_name = _job_lora_filename(job) or "none"
+    if job.turbo != "off" and job.shift_video is not None and job.shift_audio is not None:
+        return (
+            f"turbo={job.turbo}, lora={lora_name}, steps={job.steps}, "
+            f"sampler={job.sampler}, shift={job.shift_video}/{job.shift_audio}"
+        )
+    return f"turbo={job.turbo}, lora={lora_name}, steps={job.steps}, sampler={job.sampler}"
+
+
+def _apply_cli_turbo_and_steps(
+    jobs: Sequence[VideoJob],
+    *,
+    cli_turbo: str | None,
+    cli_steps: int | None,
+) -> None:
+    """Apply CLI --turbo and --steps overrides cleanly onto pending jobs.
+
+    When --turbo switches a job's preset (e.g. off -> lightx2v_4step on a 25-step manifest,
+    or turbo -> off), reset steps/sampler/lora_strength/shifts to the target preset defaults
+    unless --steps was also explicitly passed on the CLI.
+    """
+    for job in jobs:
+        if cli_turbo is not None:
+            if cli_turbo == "off":
+                if job.turbo != "off":
+                    job.turbo = "off"
+                    if cli_steps is None:
+                        job.steps = DEFAULT_STEPS
+                    job.sampler = DEFAULT_SAMPLER
+                    job.scheduler = DEFAULT_SCHEDULER
+                    job.lora_strength = None
+                    job.shift_video = None
+                    job.shift_audio = None
+            else:
+                variant = resolve_turbo_variant(cli_turbo, job.mode)
+                if variant is None:
+                    raise ValueError(
+                        f"CLI --turbo {cli_turbo!r} is not supported for mode {job.mode!r} "
+                        f"(jobs[{job.index}] {job.tag})"
+                    )
+                if cli_turbo != job.turbo:
+                    job.turbo = cli_turbo
+                    if cli_steps is None:
+                        job.steps = variant.default_steps
+                    job.sampler = variant.sampler
+                    job.scheduler = variant.scheduler
+                    job.lora_strength = variant.lora_strength
+                    job.shift_video = variant.shift_video
+                    job.shift_audio = variant.shift_audio
+        if cli_steps is not None:
+            job.steps = cli_steps
+
+
+def _summarize_turbo_mode(cli_turbo: str | None, pending_jobs: Sequence[VideoJob]) -> str:
+    if not pending_jobs:
+        return cli_turbo if cli_turbo is not None else "off"
+    distinct = sorted({j.turbo for j in pending_jobs})
+    if len(distinct) == 1:
+        return distinct[0]
+    return "mixed"
 
 
 def preflight_validate_keyframes(jobs: Sequence[VideoJob], workspace: Path) -> None:
@@ -568,6 +651,12 @@ def _execute_single_job(
             ref_video_uploads=ref_vid_ups,
             ref_audio_uploads=ref_aud_ups,
             continue_clip_upload=continue_upload,
+            turbo=job.turbo,
+            sampler=job.sampler,
+            scheduler=job.scheduler,
+            lora_strength=job.lora_strength,
+            shift_video=job.shift_video,
+            shift_audio=job.shift_audio,
         )
         wf = build_segment_workflow(
             seg, weight_plan, enable_context_windows=enable_context_windows
@@ -668,6 +757,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "MiniMax H3 diffusion quantization preset (default: auto -> pruned_bf16 on >=70GB; "
             "pruned_int8_convrot on <=48GB with PyTorch cu130+, else pruned_fp8_scaled)."
+        ),
+    )
+    parser.add_argument(
+        "--turbo",
+        default=None,
+        choices=SUPPORTED_TURBO_PRESETS,
+        help=(
+            "Optional MiniMax H3 distilled/Turbo LoRA preset (overrides manifest defaults/per-job turbo; "
+            "default: omit to respect manifest, which defaults to 'off')."
+        ),
+    )
+    parser.add_argument(
+        "--steps",
+        type=int,
+        default=None,
+        help=(
+            "Optional sampling step count override for pending jobs (e.g. 4 or 8 when A/B testing Turbo LoRAs "
+            "on an existing 25-step manifest without editing JSON)."
         ),
     )
     parser.add_argument(
@@ -818,6 +925,11 @@ def run_batch(
             exit_code = EXIT_FATAL_ERROR
             return exit_code
 
+        if args.steps is not None and args.steps < 1:
+            log(f"[error] --steps must be a positive integer, got {args.steps}")
+            exit_code = EXIT_FATAL_ERROR
+            return exit_code
+
         # Partition skipped vs pending BEFORE planning weights (Engineering Rule #1)
         results: list[JobRunResult] = []
         pending_jobs: list[VideoJob] = []
@@ -832,21 +944,48 @@ def run_batch(
                         mode=job.mode,
                         status="skipped",
                         output=job.output_relpath(),
+                        turbo=job.turbo,
+                        sampler=job.sampler,
+                        steps=job.steps,
+                        lora=_job_lora_filename(job),
                     )
                 )
             else:
                 pending_jobs.append(job)
 
+        try:
+            _apply_cli_turbo_and_steps(
+                pending_jobs,
+                cli_turbo=args.turbo,
+                cli_steps=args.steps,
+            )
+        except ValueError as exc:
+            log(f"[error] {exc}")
+            exit_code = EXIT_FATAL_ERROR
+            return exit_code
+
         gpu_profile = gpu_detector(force_no_sage=args.no_sage_attention)
         resolved_quant = resolve_quant_choice(args.quant, gpu_profile)
         resolved_video_vae = resolve_video_vae_quant_choice(args.video_vae_quant, gpu_profile)
         enable_ctx = resolve_context_windows_choice(args.context_windows, gpu_profile)
+        turbo_summary = _summarize_turbo_mode(args.turbo, pending_jobs)
         weight_plan = build_weight_plan(
             pending_jobs,
             quant=resolved_quant,
             text_encoder_quant=args.text_encoder_quant,
             video_vae_quant=resolved_video_vae,
         )
+
+        if resolved_quant.startswith("pruned_"):
+            warned_caveats: set[str] = set()
+            for job in pending_jobs:
+                if job.turbo == "off":
+                    continue
+                variant = resolve_turbo_variant(job.turbo, job.mode)
+                if variant is not None and not variant.pruned_safe and variant.caveat:
+                    if variant.caveat not in warned_caveats:
+                        warned_caveats.add(variant.caveat)
+                        log(f"[warning] {variant.caveat}")
 
         if gpu_profile is not None:
             log(
@@ -863,14 +1002,19 @@ def run_batch(
 
         log(
             f"[plan] selected={len(selected_jobs)}, skipped={len(results)}, pending={len(pending_jobs)}, "
-            f"weights={len(weight_plan.files)} file(s) (~{weight_plan.total_approx_gb} GB)"
+            f"turbo={turbo_summary}, weights={len(weight_plan.files)} file(s) (~{weight_plan.total_approx_gb} GB)"
         )
         for spec in weight_plan.files:
-            log(f"  - [{spec.role}] {spec.repo_path} (~{spec.approx_gb} GB)")
+            repo_note = f" [{spec.repo_id}]" if spec.repo_id != "Comfy-Org/MiniMax-H3" else ""
+            log(f"  - [{spec.role}]{repo_note} {spec.local_relpath} (~{spec.approx_gb} GB)")
 
         # Dry-run: also verify workflow graph construction for every pending job and exit 0
         if args.dry_run:
             for job in pending_jobs:
+                log(
+                    f"[dry-run] #{job.index} {job.tag} (mode={job.mode}, {job.width}x{job.height}, "
+                    f"{_format_job_turbo_info(job)}, audio={job.audio_mode}, upscale={job.refine_upscale})"
+                )
                 if job.mode == "mid_peak":
                     p1, p2 = split_mid_peak_segments(
                         job,
@@ -902,6 +1046,12 @@ def run_batch(
                         ref_video_uploads=[f"dry_vid_{i}.mp4" for i in range(len(job.ref_videos))],
                         ref_audio_uploads=[f"dry_aud_{i}.wav" for i in range(len(job.ref_audios))],
                         continue_clip_upload="dry_prev.mp4" if job.continue_from_prev else None,
+                        turbo=job.turbo,
+                        sampler=job.sampler,
+                        scheduler=job.scheduler,
+                        lora_strength=job.lora_strength,
+                        shift_video=job.shift_video,
+                        shift_audio=job.shift_audio,
                     )
                     build_segment_workflow(seg, weight_plan, enable_context_windows=enable_ctx)
                 results.append(
@@ -911,6 +1061,10 @@ def run_batch(
                         mode=job.mode,
                         status="dry_run",
                         output=job.output_relpath(),
+                        turbo=job.turbo,
+                        sampler=job.sampler,
+                        steps=job.steps,
+                        lora=_job_lora_filename(job),
                     )
                 )
 
@@ -923,6 +1077,7 @@ def run_batch(
                         manifest_path=manifest_path,
                         dry_run=True,
                         enable_context_windows=enable_ctx,
+                        turbo=turbo_summary,
                         gpu_profile=gpu_profile,
                         weight_plan=weight_plan,
                         results=results,
@@ -944,6 +1099,7 @@ def run_batch(
                         manifest_path=manifest_path,
                         dry_run=False,
                         enable_context_windows=enable_ctx,
+                        turbo=turbo_summary,
                         gpu_profile=gpu_profile,
                         weight_plan=weight_plan,
                         results=results,
@@ -1011,7 +1167,7 @@ def run_batch(
             job_t0 = time.monotonic()
             log(
                 f"[run] #{job.index} {job.tag} (mode={job.mode}, {job.width}x{job.height}, "
-                f"audio={job.audio_mode}, upscale={job.refine_upscale})"
+                f"{_format_job_turbo_info(job)}, audio={job.audio_mode}, upscale={job.refine_upscale})"
             )
             try:
                 parts = _execute_single_job(
@@ -1035,6 +1191,10 @@ def run_batch(
                         output=job.output_relpath(),
                         seconds=elapsed,
                         parts=parts,
+                        turbo=job.turbo,
+                        sampler=job.sampler,
+                        steps=job.steps,
+                        lora=_job_lora_filename(job),
                     )
                 )
             except (ComfyExecutionError, StitchError, FrameFitError, Exception) as exc:
@@ -1052,6 +1212,10 @@ def run_batch(
                         output=job.output_relpath(),
                         seconds=elapsed,
                         error=err_msg,
+                        turbo=job.turbo,
+                        sampler=job.sampler,
+                        steps=job.steps,
+                        lora=_job_lora_filename(job),
                     )
                 )
 
@@ -1064,6 +1228,7 @@ def run_batch(
                     manifest_path=manifest_path,
                     dry_run=False,
                     enable_context_windows=enable_ctx,
+                    turbo=turbo_summary,
                     gpu_profile=gpu_profile,
                     weight_plan=weight_plan,
                     results=results,
@@ -1089,6 +1254,7 @@ def _build_summary_payload(
     manifest_path: Path,
     dry_run: bool,
     enable_context_windows: bool,
+    turbo: str,
     gpu_profile: GPUProfile | None,
     weight_plan: WeightPlan,
     results: list[JobRunResult],
@@ -1107,6 +1273,7 @@ def _build_summary_payload(
         "manifest": str(manifest_path),
         "dry_run": dry_run,
         "context_windows": enable_context_windows,
+        "turbo": turbo,
         "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
         "elapsed_seconds": round(elapsed_seconds, 3),
         "gpu": (

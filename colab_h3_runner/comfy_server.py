@@ -17,8 +17,10 @@ from .constants import (
     NODE_CREATE_VIDEO,
     NODE_IMAGE_TO_VIDEO,
     NODE_LATENT_UPSCALE,
+    NODE_LORA_LOADER_MODEL_ONLY,
     NODE_REFERENCE_TO_VIDEO,
     NODE_SAVE_VIDEO,
+    NODE_SIGMA_SHIFT,
 )
 from .gpu_profile import GPUProfile
 from .manifest import VideoJob
@@ -43,6 +45,9 @@ def required_node_types_for_jobs(jobs: Iterable[VideoJob]) -> list[str]:
         nodes.add(NODE_ADD_GUIDE)
     if any(j.refine_upscale for j in job_list):
         nodes.add(NODE_LATENT_UPSCALE)
+    if any(j.turbo != "off" for j in job_list):
+        nodes.add(NODE_LORA_LOADER_MODEL_ONLY)
+        nodes.add(NODE_SIGMA_SHIFT)
     return sorted(nodes)
 
 

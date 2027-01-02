@@ -56,6 +56,23 @@ With `--quant auto` and `--video-vae-quant auto` (defaults), `gpu_profile.py` pr
 | `video_vae` | `vae/minimax_h3_video_vae_fp16.safetensors` | 4.85 GB | Always (shared; override via `--video-vae-quant`) |
 | `audio_vae` | `vae/minimax_h3_audio_vae_fp32.safetensors` | 0.56 GB | Any pending `audio_mode="generate"` or `r2v` audio/video |
 | `latent_upscaler` | `latent_upscale_models/minimax_h3_latent_upscaler_3d_v1_bf16.safetensors` | 0.64 GB | **Only** if any pending job has `refine_upscale: true` |
+| `lora:<name>` | `loras/<filename>` (from preset's Hugging Face repo) | 0.73–1.97 GB | **Only** if at least one pending job uses `--turbo` / manifest `turbo` |
+
+### Turbo LoRA Acceleration (Optional, 4–8 Steps vs 25 Steps)
+
+Turbo defaults to `off` (100% unchanged 25-step `res_multistep` behavior for existing `heroine_studio_h3_video_v1` manifests). Enable it via CLI (`--turbo <preset>`, optional `--steps <N>` to A/B test on an existing 25-step manifest without editing JSON), manifest `defaults`/per-job `turbo` (plus optional `sampler` / `lora_strength`), or Colab notebook params (`TURBO`, `STEPS` where `0` = manifest/preset default):
+
+| Preset | `fl2va` (`t2v`/`i2v`/`fl2v`/`mid_peak`) | `ref2va` (`r2v`) | Steps / Sampler / Shift (`video`/`audio`) | Pruned-Safe? |
+| --- | --- | --- | --- | --- |
+| `lightx2v_4step` | `lightx2v/Minimax-h3-Turbo` `minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors` (1.82 GiB) | `minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors` (1.82 GiB) | 4 / `euler` / `simple` · FL2V `6/3`, R2V `12/3` | Yes (0 `adaln` keys) |
+| `lightx2v_8step` | `lightx2v/Minimax-h3-Turbo` `minimax_h3_fl2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors` (1.82 GiB) | `minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors` (1.82 GiB) | 8 / `euler` / `simple` · FL2V `6/3`, R2V `12/3` | Yes (0 `adaln` keys) |
+| `lightx2v_8step_v10` | `Comfy-Org/MiniMax-H3` `loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors` (1.82 GiB) | `lightx2v/Minimax-h3-Turbo` `minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors` (1.82 GiB) | 8 / `euler` / `simple` · `12/3` | Yes (0 `adaln` keys) |
+| `lightx2v_fusion_4step` | — | `lightx2v/Minimax-H3-Turbo-Fusion` `pruned/minimax_h3_ref2v_turbo_fusion_4step_v1.0_lite_r32_pruned_comfyui.safetensors` (0.76 GiB) | 4 / `euler` / `simple` · `12/3` | Yes (`diff_b` converted) |
+| `lightx2v_fusion_8step` | — | `lightx2v/Minimax-H3-Turbo-Fusion` `pruned/minimax_h3_ref2v_turbo_fusion_8step_v1.0_lite_r32_pruned_comfyui.safetensors` (0.76 GiB) | 8 / `euler` / `simple` · `12/3` | Yes (`diff_b` converted) |
+| `lightx2v_8step_v12_full` | `lightx2v/Minimax-h3-Turbo` `minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors` (1.97 GiB) | same file | 8 / `euler` / `simple` · `12/3` | **No** (153 unpruned `adaln` keys) |
+| `larry_v4` | `larryvrh/MiniMax-H3-Turbo-Lora` `minimax_h3_turbo_v4_step600_ema.safetensors` (0.73 GiB) | — | 6 (4–8) / `euler` / `simple` · `12/3` | **No** (102 unpruned `adaln` keys) |
+
+> **Quantization caveats with `LoraLoaderModelOnly`:** Comfy-Org's official MiniMax H3 workflow templates run stock `LoraLoaderModelOnly` directly on `pruned_int8_convrot` and `pruned_fp8_scaled`. Because stock weight patching merges LoRA deltas transiently into quantized weights (rather than runtime bypass), outputs can be slightly softer on `int8`/`fp8` than `bf16`—pass `--quant pruned_fp8_scaled` or `pruned_bf16` (80 GB) if you want to compare. Note also upstream ComfyUI Issue `#16731` (open, reported on AMD ROCm `qwen_image_2.1_int8_convrot` with `--cache-none`) regarding warm-server LoRA corruption. For `lightx2v_8step_v12_full` and `larry_v4`, unpruned `adaln_proj.linear` keys require `--quant int8_convrot` or `bf16` (the runner warns automatically on `pruned_*`).
 
 ---
 
@@ -94,7 +111,7 @@ python /content/colab-h3-runner/run_h3_jobs.py \
 ### 2B. Google Colab · Web Notebook (Google Drive Default + Live Progress + Auto-Unassign)
 
 Open [notebooks/run_manifest.ipynb](notebooks/run_manifest.ipynb) in Google Colab (select **A100**):
-- **Web defaults**: `WORKSPACE = "/content/drive/MyDrive/heroine_studio"`, `MOUNT_DRIVE = "auto"`, `SUMMARY_JSON = ""`, and `AUTO_UNASSIGN = True`. Cell 3 does **not** pass `--auto-unassign` to the `run_h3_jobs.py` subprocess (which has no IPython kernel); instead, Cell 3's outer `try ... finally` executes `os.sync()`, sleeps 5s, and retries `google.colab.runtime.unassign()` up to 3 times when `AUTO_UNASSIGN=True` and `DRY_RUN=False`, even if the subprocess fails before starting.
+- **Web defaults**: `WORKSPACE = "/content/drive/MyDrive/heroine_studio"`, `MOUNT_DRIVE = "auto"`, `TURBO = "off"`, `STEPS = 0`, `SUMMARY_JSON = ""`, and `AUTO_UNASSIGN = True`. Cell 3 omits `--turbo` when `TURBO == "off"` and omits `--steps` when `STEPS == 0` (preserving manifest settings), and does **not** pass `--auto-unassign` to the `run_h3_jobs.py` subprocess (which has no IPython kernel); instead, Cell 3's outer `try ... finally` executes `os.sync()`, sleeps 5s, and retries `google.colab.runtime.unassign()` up to 3 times when `AUTO_UNASSIGN=True` and `DRY_RUN=False`, even if the subprocess fails before starting.
 - **CLI overrides preserved**: setting `H3_WORKSPACE=/content/job_workspace`, `H3_MOUNT_DRIVE=auto` (or `never`), and `H3_AUTO_UNASSIGN=false` switches the exact same notebook into zero-click local workspace mode for `google-colab-cli`.
 - **Live cell streaming**: Cells 2 & 3 run subprocesses with `PYTHONUNBUFFERED=1` and line-by-line `subprocess.Popen` forwarding, so `git`, `colab_bootstrap.sh`, weight downloads, per-step sampling progress bars (`[█████░░░░░] 48% (12/25) | elapsed 1m12s | ETA 1m18s`), and stage timings (Video VAE, Audio VAE, ffmpeg stitch, atomic Drive write) stream directly into the Colab cell without needing a terminal.
 

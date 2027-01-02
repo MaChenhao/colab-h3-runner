@@ -15,6 +15,8 @@ from typing import Any
 
 from .constants import (
     CANVAS_MULTIPLE,
+    DEFAULT_SAMPLER,
+    DEFAULT_SCHEDULER,
     NODE_ADD_GUIDE,
     NODE_BASIC_GUIDER,
     NODE_BASIC_SCHEDULER,
@@ -29,16 +31,19 @@ from .constants import (
     NODE_LOAD_AUDIO,
     NODE_LOAD_IMAGE,
     NODE_LOAD_VIDEO,
+    NODE_LORA_LOADER_MODEL_ONLY,
     NODE_RANDOM_NOISE,
     NODE_REFERENCE_TO_VIDEO,
     NODE_SAMPLER_CUSTOM_ADVANCED,
     NODE_SAVE_VIDEO,
+    NODE_SIGMA_SHIFT,
     NODE_SPLIT_SIGMAS,
     NODE_UNET_LOADER,
     NODE_VAE_DECODE,
     NODE_VAE_DECODE_AUDIO,
     NODE_VAE_LOADER,
     REQUIRED_FPS,
+    resolve_turbo_variant,
 )
 from .manifest import VideoJob
 from .weights import WeightPlan
@@ -67,6 +72,12 @@ class SegmentSpec:
     ref_video_uploads: list[str] = field(default_factory=list)
     ref_audio_uploads: list[str] = field(default_factory=list)
     continue_clip_upload: str | None = None
+    turbo: str = "off"
+    sampler: str = DEFAULT_SAMPLER
+    scheduler: str = DEFAULT_SCHEDULER
+    lora_strength: float | None = None
+    shift_video: float | None = None
+    shift_audio: float | None = None
 
 
 def compute_base_resolution(width: int, height: int, upscale_factor: float = 1.5) -> tuple[int, int]:
@@ -108,6 +119,12 @@ def split_mid_peak_segments(
         first_frame_upload=start_frame_upload,
         last_frame_upload=peak_frame_upload,
         continue_clip_upload=continue_clip_upload,
+        turbo=job.turbo,
+        sampler=job.sampler,
+        scheduler=job.scheduler,
+        lora_strength=job.lora_strength,
+        shift_video=job.shift_video,
+        shift_audio=job.shift_audio,
     )
     part2 = SegmentSpec(
         tag=f"{job.tag}_part2",
@@ -125,6 +142,12 @@ def split_mid_peak_segments(
         first_frame_upload=peak_frame_upload,
         last_frame_upload=end_frame_upload,
         continue_clip_upload=None,
+        turbo=job.turbo,
+        sampler=job.sampler,
+        scheduler=job.scheduler,
+        lora_strength=job.lora_strength,
+        shift_video=job.shift_video,
+        shift_audio=job.shift_audio,
     )
     return part1, part2
 
@@ -178,6 +201,51 @@ def build_segment_workflow(
         {"unet_name": unet_spec.filename, "weight_dtype": "default"},
     )
     model_ref: list[Any] = [unet_id, 0]
+
+    # Optional Turbo LoRA + MiniMaxH3SigmaShift (placed before ContextWindows / BasicGuider / BasicScheduler)
+    if segment.turbo != "off":
+        turbo_variant = resolve_turbo_variant(segment.turbo, segment.mode)
+        if turbo_variant is None:
+            raise ValueError(
+                f"Turbo preset {segment.turbo!r} is not supported for mode {segment.mode!r}"
+            )
+        available_loras = {m.local_relpath for m in weight_plan.loras}
+        if turbo_variant.model.local_relpath not in available_loras:
+            raise ValueError(
+                f"WeightPlan is missing LoRA {turbo_variant.model.local_relpath!r} required for turbo={segment.turbo!r}"
+            )
+        lora_strength = (
+            segment.lora_strength
+            if segment.lora_strength is not None
+            else turbo_variant.lora_strength
+        )
+        lora_id = g.add(
+            NODE_LORA_LOADER_MODEL_ONLY,
+            {
+                "model": model_ref,
+                "lora_name": turbo_variant.model.filename,
+                "strength_model": lora_strength,
+            },
+        )
+        shift_video = (
+            segment.shift_video
+            if segment.shift_video is not None
+            else turbo_variant.shift_video
+        )
+        shift_audio = (
+            segment.shift_audio
+            if segment.shift_audio is not None
+            else turbo_variant.shift_audio
+        )
+        shift_id = g.add(
+            NODE_SIGMA_SHIFT,
+            {
+                "model": [lora_id, 0],
+                "shift_video": shift_video,
+                "shift_audio": shift_audio,
+            },
+        )
+        model_ref = [shift_id, 0]
 
     if enable_context_windows:
         context_length = max(22, min(segment.frames, 124))
@@ -320,12 +388,12 @@ def build_segment_workflow(
     pos1_ref, lat1_ref = _add_conditioning_node(pass1_w, pass1_h)
 
     noise1_id = g.add(NODE_RANDOM_NOISE, {"noise_seed": segment.seed})
-    sampler_id = g.add(NODE_KSAMPLER_SELECT, {"sampler_name": "res_multistep"})
+    sampler_id = g.add(NODE_KSAMPLER_SELECT, {"sampler_name": segment.sampler})
     scheduler_id = g.add(
         NODE_BASIC_SCHEDULER,
         {
             "model": model_ref,
-            "scheduler": "simple",
+            "scheduler": segment.scheduler,
             "steps": segment.steps,
             "denoise": 1.0,
         },

@@ -19,6 +19,7 @@ from .constants import (
     SUPPORTED_VIDEO_VAE_QUANTS,
     TEXT_ENCODER_MODELS,
     VIDEO_VAE_MODELS,
+    resolve_turbo_variant,
 )
 from .manifest import VideoJob
 
@@ -36,16 +37,18 @@ class WeightPlan:
     video_vae: ModelSpec | None
     audio_vae: ModelSpec | None
     latent_upscaler: ModelSpec | None
+    loras: tuple[ModelSpec, ...] = ()
 
     @property
     def files(self) -> tuple[ModelSpec, ...]:
-        ordered = [
+        ordered: list[ModelSpec | None] = [
             self.fl2va_model,
             self.ref2va_model,
             self.text_encoder,
             self.video_vae,
             self.audio_vae,
             self.latent_upscaler,
+            *self.loras,
         ]
         return tuple(m for m in ordered if m is not None)
 
@@ -59,8 +62,24 @@ class WeightPlan:
             "text_encoder_quant": self.text_encoder_quant,
             "video_vae_quant": self.video_vae_quant,
             "total_approx_gb": self.total_approx_gb,
+            "loras": [
+                {
+                    "role": m.role,
+                    "repo_id": m.repo_id,
+                    "repo_path": m.repo_path,
+                    "local_relpath": m.local_relpath,
+                    "approx_gb": m.approx_gb,
+                }
+                for m in self.loras
+            ],
             "files": [
-                {"role": m.role, "repo_path": m.repo_path, "approx_gb": m.approx_gb}
+                {
+                    "role": m.role,
+                    "repo_id": m.repo_id,
+                    "repo_path": m.repo_path,
+                    "local_relpath": m.local_relpath,
+                    "approx_gb": m.approx_gb,
+                }
                 for m in self.files
             ],
         }
@@ -113,6 +132,16 @@ def build_weight_plan(
         for j in jobs
     )
 
+    lora_map: dict[str, ModelSpec] = {}
+    for j in jobs:
+        if j.turbo != "off":
+            variant = resolve_turbo_variant(j.turbo, j.mode)
+            if variant is None:
+                raise ValueError(
+                    f"Turbo preset {j.turbo!r} is not supported for mode {j.mode!r} (job {j.tag!r})"
+                )
+            lora_map.setdefault(variant.model.local_relpath, variant.model)
+
     return WeightPlan(
         quant=quant,
         text_encoder_quant=text_encoder_quant,
@@ -123,6 +152,7 @@ def build_weight_plan(
         video_vae=VIDEO_VAE_MODELS[video_vae_quant],
         audio_vae=AUDIO_VAE_MODEL if need_audio_vae else None,
         latent_upscaler=LATENT_UPSCALER_MODEL if need_upscaler else None,
+        loras=tuple(lora_map.values()),
     )
 
 
@@ -206,33 +236,53 @@ def ensure_weights_on_local_disk(
 
     resolved_paths: dict[str, Path] = {}
     for spec in plan.files:
-        local_target = local_models_dir / Path(*spec.repo_path.split("/"))
+        effective_repo_id = repo_id if spec.repo_id == HF_REPO_ID else spec.repo_id
+        local_rel_parts = spec.local_relpath.split("/")
+        local_target = local_models_dir / Path(*local_rel_parts)
         if local_target.is_file() and local_target.stat().st_size > 0:
-            log(f"[weights] local hit: {spec.repo_path}")
+            log(f"[weights] local hit: {spec.local_relpath}")
             resolved_paths[spec.role] = local_target
             continue
 
         if model_cache_dir is not None:
-            cache_src = model_cache_dir / Path(*spec.repo_path.split("/"))
+            cache_src = model_cache_dir / Path(*local_rel_parts)
             if cache_src.is_file() and cache_src.stat().st_size > 0:
-                log(f"[weights] copying from cache -> local SSD: {spec.repo_path} (~{spec.approx_gb} GB)")
+                log(f"[weights] copying from cache -> local SSD: {spec.local_relpath} (~{spec.approx_gb} GB)")
                 _atomic_copy_file(cache_src, local_target)
                 resolved_paths[spec.role] = local_target
                 continue
 
-        log(f"[weights] downloading from HF ({repo_id}): {spec.repo_path} (~{spec.approx_gb} GB)")
-        downloaded_path = download_fn(repo_id, spec.repo_path, local_models_dir)
+        log(
+            f"[weights] downloading from HF ({effective_repo_id}): {spec.repo_path} "
+            f"-> {spec.local_relpath} (~{spec.approx_gb} GB)"
+        )
+        needs_stage_move = spec.local_relpath != spec.repo_path
+        download_root = (
+            local_models_dir / ".hf_staging" / effective_repo_id.replace("/", "__")
+            if needs_stage_move
+            else local_models_dir
+        )
+        if needs_stage_move:
+            download_root.mkdir(parents=True, exist_ok=True)
+        downloaded_path = download_fn(effective_repo_id, spec.repo_path, download_root)
         if not local_target.is_file():
             if downloaded_path.is_file():
-                _atomic_copy_file(downloaded_path, local_target)
+                if needs_stage_move:
+                    local_target.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        os.replace(downloaded_path, local_target)
+                    except OSError:
+                        _atomic_copy_file(downloaded_path, local_target)
+                else:
+                    _atomic_copy_file(downloaded_path, local_target)
             else:
                 raise FileNotFoundError(
-                    f"Download for {spec.repo_path} did not produce expected file {local_target}"
+                    f"Download for {effective_repo_id}:{spec.repo_path} did not produce expected file {local_target}"
                 )
         resolved_paths[spec.role] = local_target
 
         if model_cache_dir is not None and sync_back_to_cache:
-            cache_dst = model_cache_dir / Path(*spec.repo_path.split("/"))
+            cache_dst = model_cache_dir / Path(*local_rel_parts)
             if not (cache_dst.is_file() and cache_dst.stat().st_size > 0):
                 log(f"[weights] caching back to {cache_dst}")
                 _atomic_copy_file(local_target, cache_dst)

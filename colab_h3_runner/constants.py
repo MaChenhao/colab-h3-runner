@@ -26,6 +26,9 @@ SUPPORTED_QUANTS = (
 SUPPORTED_TEXT_ENCODER_QUANTS = ("nvfp4_awq", "int8_convrot", "bf16")
 SUPPORTED_VIDEO_VAE_QUANTS = ("auto", "fp16", "int8_convrot")
 SUPPORTED_CONTEXT_WINDOWS = ("auto", "on", "off")
+DEFAULT_SAMPLER = "res_multistep"
+DEFAULT_SCHEDULER = "simple"
+DEFAULT_STEPS = 25
 
 # Video geometry & temporal constraints (ComfyUI nodes_minimax_h3.py)
 REQUIRED_FPS = 24
@@ -52,6 +55,7 @@ MIN_COMFY_VERSION = (0, 30, 0)
 
 # Official ComfyUI >= 0.30.0 MiniMax H3 node class_types
 NODE_UNET_LOADER = "UNETLoader"
+NODE_LORA_LOADER_MODEL_ONLY = "LoraLoaderModelOnly"
 NODE_CLIP_LOADER = "CLIPLoader"
 NODE_VAE_LOADER = "VAELoader"
 NODE_LATENT_UPSCALE_LOADER = "LatentUpscaleModelLoader"
@@ -79,19 +83,286 @@ NODE_LOAD_AUDIO = "LoadAudio"
 
 @dataclass(frozen=True)
 class ModelSpec:
-    """Single weight file inside Comfy-Org/MiniMax-H3 and ComfyUI/models/."""
+    """Single weight file inside a Hugging Face repo and ComfyUI/models/."""
 
     role: str
     repo_path: str
     approx_gb: float
+    repo_id: str = HF_REPO_ID
+    local_relpath_override: str | None = None
 
     @property
     def filename(self) -> str:
         return self.repo_path.rsplit("/", 1)[-1]
 
     @property
+    def local_relpath(self) -> str:
+        return self.local_relpath_override or self.repo_path
+
+    @property
     def subdir(self) -> str:
-        return self.repo_path.split("/", 1)[0]
+        return self.local_relpath.split("/", 1)[0]
+
+
+@dataclass(frozen=True)
+class TurboVariant:
+    """Verified ComfyUI Turbo LoRA specification for one H3 model family (fl2va or ref2va)."""
+
+    model: ModelSpec
+    default_steps: int
+    sampler: str
+    scheduler: str
+    shift_video: float
+    shift_audio: float
+    lora_strength: float
+    pruned_safe: bool
+    caveat: str | None = None
+
+
+@dataclass(frozen=True)
+class TurboPreset:
+    """Named Turbo acceleration preset covering fl2va and/or ref2va H3 backbones."""
+
+    name: str
+    description: str
+    fl2va: TurboVariant | None = None
+    ref2va: TurboVariant | None = None
+
+
+def _lora_spec(repo_id: str, repo_path: str, approx_gb: float) -> ModelSpec:
+    filename = repo_path.rsplit("/", 1)[-1]
+    local_relpath = f"loras/{filename}"
+    return ModelSpec(
+        role=f"lora:{filename}",
+        repo_path=repo_path,
+        approx_gb=approx_gb,
+        repo_id=repo_id,
+        local_relpath_override=None if repo_path == local_relpath else local_relpath,
+    )
+
+
+_LIGHTX2V_TURBO_REPO = "lightx2v/Minimax-h3-Turbo"
+_LIGHTX2V_FUSION_REPO = "lightx2v/Minimax-H3-Turbo-Fusion"
+_LARRY_TURBO_REPO = "larryvrh/MiniMax-H3-Turbo-Lora"
+
+_ADALN_UNPRUNED_WARNING_V12 = (
+    "lightx2v_8step_v12_full contains 153 unpruned adaln_proj.linear LoRA tensors (no diff_b). "
+    "On pruned_* checkpoints, stock LoraLoaderModelOnly cannot apply those adaLN updates cleanly; "
+    "prefer --quant int8_convrot or --quant bf16, or switch to --turbo lightx2v_8step (v1.1, pruned-safe)."
+)
+_ADALN_UNPRUNED_WARNING_LARRY = (
+    "larry_v4 contains 102 unpruned adaln_proj.linear LoRA tensors (no diff_b). "
+    "On pruned_* checkpoints, Larry's weights require the Larryvrh/ComfyUI-MiniMax-H3-Turbo custom node "
+    "(with h3_silu_temb_grid.safetensors) instead of stock LoraLoaderModelOnly; "
+    "prefer --quant int8_convrot or --quant bf16, or switch to --turbo lightx2v_4step / lightx2v_8step."
+)
+
+TURBO_PRESETS: dict[str, TurboPreset] = {
+    "lightx2v_4step": TurboPreset(
+        name="lightx2v_4step",
+        description="LightX2V 4-step 768p ComfyUI LoRAs (FL2V v1.3 shift 6/3, REF2V v1.0 shift 12/3; pruned-safe).",
+        fl2va=TurboVariant(
+            model=_lora_spec(
+                _LIGHTX2V_TURBO_REPO,
+                "minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors",
+                1.82,
+            ),
+            default_steps=4,
+            sampler="euler",
+            scheduler="simple",
+            shift_video=6.0,
+            shift_audio=3.0,
+            lora_strength=1.0,
+            pruned_safe=True,
+        ),
+        ref2va=TurboVariant(
+            model=_lora_spec(
+                _LIGHTX2V_TURBO_REPO,
+                "minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
+                1.82,
+            ),
+            default_steps=4,
+            sampler="euler",
+            scheduler="simple",
+            shift_video=12.0,
+            shift_audio=3.0,
+            lora_strength=1.0,
+            pruned_safe=True,
+        ),
+    ),
+    "lightx2v_8step": TurboPreset(
+        name="lightx2v_8step",
+        description="LightX2V 8-step 768p ComfyUI LoRAs (FL2V v1.1 shift 6/3, REF2V v1.1 shift 12/3; pruned-safe).",
+        fl2va=TurboVariant(
+            model=_lora_spec(
+                _LIGHTX2V_TURBO_REPO,
+                "minimax_h3_fl2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors",
+                1.82,
+            ),
+            default_steps=8,
+            sampler="euler",
+            scheduler="simple",
+            shift_video=6.0,
+            shift_audio=3.0,
+            lora_strength=1.0,
+            pruned_safe=True,
+        ),
+        ref2va=TurboVariant(
+            model=_lora_spec(
+                _LIGHTX2V_TURBO_REPO,
+                "minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors",
+                1.82,
+            ),
+            default_steps=8,
+            sampler="euler",
+            scheduler="simple",
+            shift_video=12.0,
+            shift_audio=3.0,
+            lora_strength=1.0,
+            pruned_safe=True,
+        ),
+    ),
+    "lightx2v_8step_v10": TurboPreset(
+        name="lightx2v_8step_v10",
+        description="Comfy-Org template FL2V 8-step v1.0 (544p mixed, shift 12/3) + REF2V 8-step v1.0 (shift 12/3; pruned-safe).",
+        fl2va=TurboVariant(
+            model=_lora_spec(
+                HF_REPO_ID,
+                "loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+                1.82,
+            ),
+            default_steps=8,
+            sampler="euler",
+            scheduler="simple",
+            shift_video=12.0,
+            shift_audio=3.0,
+            lora_strength=1.0,
+            pruned_safe=True,
+        ),
+        ref2va=TurboVariant(
+            model=_lora_spec(
+                _LIGHTX2V_TURBO_REPO,
+                "minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
+                1.82,
+            ),
+            default_steps=8,
+            sampler="euler",
+            scheduler="simple",
+            shift_video=12.0,
+            shift_audio=3.0,
+            lora_strength=1.0,
+            pruned_safe=True,
+        ),
+    ),
+    "lightx2v_fusion_4step": TurboPreset(
+        name="lightx2v_fusion_4step",
+        description="LightX2V Ref2VA Turbo Fusion 4-step Lite r32 (pruned diff_b converted, shift 12/3; r2v only).",
+        fl2va=None,
+        ref2va=TurboVariant(
+            model=_lora_spec(
+                _LIGHTX2V_FUSION_REPO,
+                "pruned/minimax_h3_ref2v_turbo_fusion_4step_v1.0_lite_r32_pruned_comfyui.safetensors",
+                0.76,
+            ),
+            default_steps=4,
+            sampler="euler",
+            scheduler="simple",
+            shift_video=12.0,
+            shift_audio=3.0,
+            lora_strength=1.0,
+            pruned_safe=True,
+        ),
+    ),
+    "lightx2v_fusion_8step": TurboPreset(
+        name="lightx2v_fusion_8step",
+        description="LightX2V Ref2VA Turbo Fusion 8-step Lite r32 (pruned diff_b converted, shift 12/3; r2v only).",
+        fl2va=None,
+        ref2va=TurboVariant(
+            model=_lora_spec(
+                _LIGHTX2V_FUSION_REPO,
+                "pruned/minimax_h3_ref2v_turbo_fusion_8step_v1.0_lite_r32_pruned_comfyui.safetensors",
+                0.76,
+            ),
+            default_steps=8,
+            sampler="euler",
+            scheduler="simple",
+            shift_video=12.0,
+            shift_audio=3.0,
+            lora_strength=1.0,
+            pruned_safe=True,
+        ),
+    ),
+    "lightx2v_8step_v12_full": TurboPreset(
+        name="lightx2v_8step_v12_full",
+        description="LightX2V FL2V/Ref2VA 8-step v1.2 (shift 12/3; contains unpruned adaLN keys — best on unpruned bf16/int8_convrot).",
+        fl2va=TurboVariant(
+            model=_lora_spec(
+                _LIGHTX2V_TURBO_REPO,
+                "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
+                1.97,
+            ),
+            default_steps=8,
+            sampler="euler",
+            scheduler="simple",
+            shift_video=12.0,
+            shift_audio=3.0,
+            lora_strength=1.0,
+            pruned_safe=False,
+            caveat=_ADALN_UNPRUNED_WARNING_V12,
+        ),
+        ref2va=TurboVariant(
+            model=_lora_spec(
+                _LIGHTX2V_TURBO_REPO,
+                "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
+                1.97,
+            ),
+            default_steps=8,
+            sampler="euler",
+            scheduler="simple",
+            shift_video=12.0,
+            shift_audio=3.0,
+            lora_strength=1.0,
+            pruned_safe=False,
+            caveat=_ADALN_UNPRUNED_WARNING_V12,
+        ),
+    ),
+    "larry_v4": TurboPreset(
+        name="larry_v4",
+        description="larryvrh MiniMax-H3 Turbo v4 step-600 EMA (6 steps, shift 12/3; unpruned adaLN keys; fl2va/t2v/i2v/mid_peak only).",
+        fl2va=TurboVariant(
+            model=_lora_spec(
+                _LARRY_TURBO_REPO,
+                "minimax_h3_turbo_v4_step600_ema.safetensors",
+                0.73,
+            ),
+            default_steps=6,
+            sampler="euler",
+            scheduler="simple",
+            shift_video=12.0,
+            shift_audio=3.0,
+            lora_strength=1.0,
+            pruned_safe=False,
+            caveat=_ADALN_UNPRUNED_WARNING_LARRY,
+        ),
+        ref2va=None,
+    ),
+}
+
+SUPPORTED_TURBO_PRESETS: tuple[str, ...] = ("off", *TURBO_PRESETS.keys())
+
+
+def resolve_turbo_variant(preset_name: str, mode: str) -> TurboVariant | None:
+    """Return the TurboVariant for (preset_name, job_mode), or None if off or unsupported for mode."""
+    if preset_name == "off":
+        return None
+    preset = TURBO_PRESETS.get(preset_name)
+    if preset is None:
+        raise ValueError(
+            f"Unsupported turbo preset: {preset_name!r} (expected one of {SUPPORTED_TURBO_PRESETS})"
+        )
+    if mode == "r2v":
+        return preset.ref2va
+    return preset.fl2va
 
 
 FL2VA_MODELS: dict[str, ModelSpec] = {

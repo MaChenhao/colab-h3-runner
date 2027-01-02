@@ -152,6 +152,7 @@ main() {
   # 5. Pre-create local ComfyUI model, headless web root & input/output directories
   mkdir -p \
     "${COMFY_DIR}/models/diffusion_models" \
+    "${COMFY_DIR}/models/loras" \
     "${COMFY_DIR}/models/text_encoders" \
     "${COMFY_DIR}/models/vae" \
     "${COMFY_DIR}/models/latent_upscale_models" \
